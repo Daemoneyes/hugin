@@ -61,10 +61,10 @@ DASHBOARD_HTML = r"""<!doctype html>
   html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:13px;line-height:1.45}
   button,select,input,textarea{font-family:inherit;font-size:12px;color:var(--fg)}
   .app{display:flex;flex-direction:column;height:100%}
-  .topbar{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--surface);border-bottom:1px solid var(--border);gap:12px;flex-shrink:0}
+  .topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--surface);border-bottom:1px solid var(--border);gap:12px;flex-shrink:0}
   .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:14px}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
-  .top-actions{display:flex;align-items:center;gap:8px}
+  .top-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
   .btn{background:var(--surface-2);border:1px solid var(--border);padding:5px 10px;border-radius:6px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   .btn:hover{border-color:var(--accent)}
   .btn-primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
@@ -109,17 +109,18 @@ DASHBOARD_HTML = r"""<!doctype html>
   .q-id{font-family:var(--mono);font-size:11px;color:var(--muted)}
   .q-title{font-weight:600;font-size:12.5px}
   .q-meta{display:flex;flex-wrap:wrap;gap:5px;align-items:center;font-size:11px;color:var(--muted)}
-  .detail{flex:1;min-width:0;overflow-y:auto;padding:14px 18px;display:flex;flex-direction:column;gap:12px}
+  .detail{flex:1;min-width:0;overflow-y:auto;overflow-wrap:anywhere;padding:14px 18px;display:flex;flex-direction:column;gap:12px}
   .detail-head{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
-  .detail-row1{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
   .detail-title{font-size:16px;font-weight:700}
-  .detail-actions{display:flex;flex-wrap:wrap;gap:6px}
+  .detail-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .detail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .detail-head .btn:not(.btn-ok){padding:3px 8px}
   .card-box{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
-  .result-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
-  .result-summary{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:6px}
+  .result-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
+  .result-summary{font-weight:600;margin-top:6px}
   .gates{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin-top:6px;font-size:11px;color:var(--muted)}
   .gates code{font-family:var(--mono);color:var(--fg);overflow-wrap:anywhere}
-  .diff-stat{font-family:var(--mono);font-size:11px;color:var(--muted);white-space:pre;overflow:auto;max-height:96px;margin:6px 0 0}
+  .diff-stat{font-family:var(--mono);font-size:11px;color:var(--muted);white-space:pre-wrap;overflow:auto;max-height:96px;margin:6px 0 0}
   .report-pre,.md{background:var(--bg);border:1px solid var(--border);border-radius:6px;margin:8px 0 0;overflow-wrap:anywhere}
   .report-pre{padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap}
   .md{min-width:0;max-width:100%;padding:4px 14px;line-height:1.55;overflow-wrap:anywhere}
@@ -138,12 +139,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   .md hr{border:0;border-top:1px solid var(--border);margin:10px 0}
   .brief{min-width:0}
   .brief-clamped{max-height:168px;overflow:hidden}
-  .brief-toggle{margin-top:6px;padding:0;color:var(--accent);border:0;background:none;font-size:12px;cursor:pointer}
+  .brief-toggle{align-self:flex-start;padding:0;color:var(--accent);border:0;background:none;font-size:12px;cursor:pointer}
   .timeline{display:flex;flex-direction:column;gap:7px}
   .tl-item{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:8px 11px}
   .tl-item.human{border-left:3px solid var(--ok)}
   .tl-item.ai{border-left:3px solid var(--accent)}
-  .tl-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:3px}
+  .tl-head{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);margin-bottom:3px}
   .tl-text{min-width:0;max-width:100%}
   .q-item.merging{border-left-color:var(--deep)}
   .q-item.resolving_conflict{border-left-color:var(--p1)}
@@ -285,7 +286,7 @@ function resultCard(c){
     }else body=`<div class="q-meta">${ui.key===key?'The report could not be loaded.':'Loading report…'}</div>`;
   }
   if(c.last_output_path)buttons+=`<button class="btn" aria-expanded="${open}" title="${esc(c.last_output_path)}" onclick="toggleReport('${id}')">${open?'Hide full report ▾':'Show full report ▸'}</button>`;
-  return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary" title="${esc(res.summary)}">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
+  return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
 }
 function renderDetail(){
   const el=document.getElementById('detailPane');
@@ -302,7 +303,7 @@ function renderDetail(){
   const briefOpen=BRIEF_OPEN.has(c.id);
   const briefClass=c.description_long&&!briefOpen?'brief md brief-clamped':'brief md';
   const brief=c.description?`<div class="${briefClass}">${c.description_html||`<p>${esc(c.description)}</p>`}</div>${c.description_long?`<button class="brief-toggle" aria-expanded="${briefOpen}" onclick="toggleBrief('${esc(c.id)}')">${briefOpen?'Collapse brief ▴':'Show full brief ▾'}</button>`:''}`:'';
-  const markup=`<div class="detail-head"><div class="detail-row1"><div><div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div>${brief}</div><div class="detail-actions">${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="timeline">${tl}</div>${replyBar}`;
+  const markup=`<div class="detail-head"><div class="detail-meta">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div><div class="detail-actions">${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div>${blockForm}${respawnForm}${brief}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="timeline">${tl}</div>${replyBar}`;
   // Live polling re-renders constantly: leaving unchanged markup alone keeps scroll and text selection.
   if(el.lastMarkup===markup)return;
   el.lastMarkup=markup;el.innerHTML=markup;
