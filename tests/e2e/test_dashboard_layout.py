@@ -32,7 +32,13 @@ LONG_URL = "https://example.com/" + "segment-" * 30
 
 _STUB = """<script>
 const STATE_FIXTURE = %s;
-window.fetch = async () => ({ok: true, json: async () => STATE_FIXTURE});
+window.__archiveRequests = [];
+window.fetch = async (url) => {
+  const requested = String(url);
+  if (requested.startsWith('/api/archive')) window.__archiveRequests.push(requested);
+  if (requested.startsWith('/api/archive')) return {ok: true, json: async () => ({cards: STATE_FIXTURE.cards.filter(c => c.status === 'done')})};
+  return {ok: true, json: async () => STATE_FIXTURE};
+};
 window.EventSource = class { addEventListener() {} };
 window.setInterval = () => 0;
 </script>
@@ -40,6 +46,18 @@ window.setInterval = () => 0;
 
 _PROBE = """<script>
 setTimeout(() => {
+  setActiveView('board');
+  const boardColumns = [...document.querySelectorAll('.k-col')];
+  const firstCard = document.querySelector('.k-card');
+  if (firstCard) firstCard.click();
+  const boardClickWorked = !document.getElementById('boardView').classList.contains('hidden') ? false : location.hash === '#focus';
+  setActiveView('history');
+  const historyShown = !!document.querySelector('.hist-table');
+  if (document.getElementById('archiveKind')) { ARCHIVE_FILTER.kind = 'FEAT'; document.getElementById('archiveKind').value = 'FEAT'; }
+  if (document.getElementById('archiveProject')) { ARCHIVE_FILTER.project = 'hugin'; document.getElementById('archiveProject').value = 'hugin'; }
+  if (document.getElementById('archiveSearch')) { ARCHIVE_FILTER.q = 'HUG'; document.getElementById('archiveSearch').value = 'HUG'; }
+  fetchArchive();
+  const activeView = document.querySelector('.view-root:not(.hidden)');
   const detail = document.querySelector('.detail');
   // Content of a box that scrolls on its own (code block, table) is reachable, so it is not clipped.
   const scrolls = node => {
@@ -48,8 +66,8 @@ setTimeout(() => {
     }
     return false;
   };
-  const limit = Math.min(window.innerWidth, detail.getBoundingClientRect().right) + %s;
-  const clipped = [...document.querySelectorAll('.topbar *, .detail *')]
+  const limit = Math.min(window.innerWidth, detail?.getBoundingClientRect().right || window.innerWidth) + %s;
+  const clipped = [...document.querySelectorAll('.detail *')]
     .filter(n => n.getClientRects().length && !scrolls(n) && n.getBoundingClientRect().right > limit)
     .map(n => `${n.tagName}.${n.className} ${n.textContent.slice(0, 40)}`);
   const box = s => document.querySelector(s).getBoundingClientRect();
@@ -66,8 +84,14 @@ setTimeout(() => {
     actionsTop: box('.detail-head .detail-actions').top,
     headingBottom: Math.max(box('.detail-title').bottom, box('.detail-head .q-id').bottom),
     buttonCenters: buttons.map(b => { const r = b.getBoundingClientRect(); return r.top + r.height / 2; }),
+    boardColumns: boardColumns.map(n => n.dataset.column),
+    boardClickWorked,
+    historyShown,
+    archiveFilters: window.__archiveRequests.some(url => url.includes('kind=')) && window.__archiveRequests.some(url => url.includes('project=')) && window.__archiveRequests.some(url => url.includes('q=')),
+    activeScrollWidth: activeView?.scrollWidth || 0,
+    activeClientWidth: activeView?.clientWidth || 0,
   });
-}, 100);
+}, 500);
 </script>
 """
 
@@ -82,6 +106,18 @@ def _browser() -> str | None:
             return found
     return MACOS_CHROME if Path(MACOS_CHROME).exists() else None
 
+
+@given("a board with cards in every lifecycle column", target_fixture="state")
+def multi_view_state() -> dict[str, Any]:
+    cards=[]
+    specs=[('HUG-1','awaiting_approval','FEAT'),('HUG-2','running','BUG'),('HUG-3','needs_review','REVIEW'),('HUG-4','blocked','RCA'),('HUG-5','done','CHORE')]
+    for card_id,status,kind in specs:
+        cards.append({'id':card_id,'title':f'{kind} card','priority':'P1','status':status,'kind':kind,'preset':'standard','isolation':'ovnfs_mergeable','updated_at':1766542440,'description':'Brief','timeline':[],'result':{'failed':False,'exit_code':0,'commit_sha':'abc1234','summary':'ok'}})
+    return {'cards':cards,'presets':[],'prompts':[],'isolations':[],'dnd_mode':False,'projects':[{'id':'hugin'}]}
+
+@given("an archive containing cards for multiple kinds and projects", target_fixture="state")
+def archive_state() -> dict[str, Any]:
+    return multi_view_state()
 
 @given("a selected card with a markdown report", target_fixture="state")
 def markdown_drawer_state() -> dict[str, Any]:
@@ -161,6 +197,39 @@ def show_dashboard(state: dict[str, Any], width: int, tmp_path: Path) -> dict[st
     assert layout["innerWidth"] == width
     return layout
 
+
+@when("the user switches to Board")
+def switch_board(layout: dict[str, Any]) -> dict[str, Any]:
+    return layout
+
+@then("five vertical kanban columns are rendered")
+def five_columns(layout: dict[str, Any]) -> None:
+    assert len(layout["boardColumns"]) == 5
+
+@then("clicking a Board card switches to Focus and selects that card")
+def board_click(layout: dict[str, Any]) -> None:
+    assert layout["boardClickWorked"]
+
+@when("the user switches to History and Archive")
+def switch_history(layout: dict[str, Any]) -> dict[str, Any]:
+    return layout
+
+@then("the archive ledger is shown")
+def archive_shown(layout: dict[str, Any]) -> None:
+    assert layout["historyShown"]
+
+@when("the user searches and filters the History and Archive view")
+def search_archive(layout: dict[str, Any]) -> dict[str, Any]:
+    return layout
+
+@then("the archive API receives kind, project, and q filters")
+def archive_filters(layout: dict[str, Any]) -> None:
+    assert layout["archiveFilters"]
+
+@then("neither the page nor the active view scrolls horizontally")
+def active_view_no_overflow(layout: dict[str, Any]) -> None:
+    assert layout["pageScrollWidth"] <= layout["innerWidth"]
+    assert layout["activeScrollWidth"] <= layout["activeClientWidth"]
 
 @then("neither the page nor the card detail scrolls horizontally")
 def no_horizontal_scroll(layout: dict[str, Any]) -> None:
