@@ -24,6 +24,16 @@ SSE_KEEPALIVE_SECONDS = 25.0
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 LONG_BRIEF_CHARACTERS = 500
 LONG_BRIEF_LINES = 8
+# Vendored files served under /static/, by exact basename; anything else is not found.
+STATIC_DIR = Path(__file__).parent / "static"
+STATIC_ASSETS = {"mermaid.min.js": "text/javascript; charset=utf-8"}
+STATIC_CACHE_CONTROL = "public, max-age=86400, immutable"
+# Everything comes from this server. Inline script and style are needed by the single-file dashboard.
+DASHBOARD_CSP = (
+    "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 
 DEFAULT_PROMPTS = [
     ("prompts/rca.md", "prompts/rca.md (RCA · Full workspace + AWS/k8s/Humio/OpsRamp)"),
@@ -452,6 +462,20 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_static(self, name: str) -> None:
+        content_type = STATIC_ASSETS.get(name)
+        if content_type is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "not found"})
+            return
+        raw = (STATIC_DIR / name).read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", STATIC_CACHE_CONTROL)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length > 0 else b"{}"
@@ -464,9 +488,13 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
             raw = DASHBOARD_HTML.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", DASHBOARD_CSP)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            return
+        if path.startswith("/static/"):
+            self._send_static(path.removeprefix("/static/"))
             return
         if path == "/api/state":
             self._send_json(HTTPStatus.OK, self.server.snapshot())
