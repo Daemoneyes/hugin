@@ -93,6 +93,9 @@ DASHBOARD_HTML = r"""<!doctype html>
   .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:14px}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
   .top-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .view-switcher{display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)}
+  .view-switcher button{border:0;background:transparent;color:var(--muted);padding:5px 9px;border-radius:6px;cursor:pointer;font-weight:650;white-space:nowrap}
+  .view-switcher button.active{background:var(--surface);color:var(--fg);box-shadow:0 1px 3px rgba(2,6,23,.18)}
   .btn{background:var(--surface-2);border:1px solid var(--border);padding:5px 10px;border-radius:6px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   .btn:hover{border-color:var(--accent)}
   .btn-primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
@@ -182,6 +185,30 @@ DASHBOARD_HTML = r"""<!doctype html>
   .reply-bar{display:flex;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
   .toast{position:fixed;bottom:14px;right:14px;background:var(--surface-2);border:1px solid var(--accent);padding:8px 12px;border-radius:7px;font-size:12px;opacity:0;pointer-events:none;transition:opacity .18s}
   .toast.show{opacity:1}
+  .view-root{flex:1;min-height:0;overflow:hidden}
+  .view-root.hidden{display:none}
+  .board-view{height:100%;overflow-x:auto;padding:14px;display:grid;grid-template-columns:repeat(5,minmax(220px,1fr));gap:10px;align-items:start}
+  .board-progress{position:absolute;left:0;right:0;top:0;height:3px;background:var(--border);overflow:hidden}
+  .board-progress i{display:block;height:100%;background:var(--ok)}
+  .k-col{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:8px;display:flex;flex-direction:column;gap:7px;max-height:100%;overflow-y:auto}
+  .k-col-head{display:flex;justify-content:space-between;align-items:center;padding:3px 2px 7px;border-bottom:1px solid var(--border);font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.04em}
+  .k-count{font-family:var(--mono);color:var(--muted);font-size:10px}
+  .k-card{position:relative;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:8px 9px 8px 12px;display:flex;flex-direction:column;gap:5px;cursor:pointer;box-shadow:0 5px 14px rgba(2,6,23,.10);border-left:3px solid var(--k-color,var(--muted))}
+  .k-card:hover{border-color:var(--accent);transform:translateY(-1px)}
+  .k-card.kind-SPIKE{--k-color:#a855f7}.k-card.kind-FEAT{--k-color:#22c55e}.k-card.kind-BUG{--k-color:#fb7185}.k-card.kind-RCA{--k-color:#fb923c}.k-card.kind-REVIEW{--k-color:#60a5fa}.k-card.kind-CHORE{--k-color:#94a3b8}
+  .k-top,.k-meta{display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap}
+  .k-title{font-size:12.5px;font-weight:650;line-height:1.35}
+  .k-time{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  .history-view{height:100%;overflow:auto;padding:16px 20px;display:flex;flex-direction:column;gap:12px}
+  .hist-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:9px}
+  .hist-toolbar input,.hist-toolbar select{background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:6px 8px}
+  .hist-toolbar input{min-width:180px}
+  .hist-table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+  .hist-table{width:100%;border-collapse:collapse;min-width:780px}
+  .hist-table th,.hist-table td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+  .hist-table th{background:var(--surface-2);color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em}
+  .hist-table tr:hover td{background:var(--surface-2)}
+  .hist-link{color:var(--accent);background:none;border:0;padding:0;cursor:pointer;font-weight:650}
 </style>
 </head>
 <body>
@@ -192,16 +219,23 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span>Hugin</span>
       <span id="sseLabel" class="live-pill"><i></i><span>Live</span></span>
     </div>
+    <nav class="view-switcher" aria-label="Dashboard view">
+      <button id="viewFocus" data-view="focus">Focus / Triage</button>
+      <button id="viewBoard" data-view="board">Board</button>
+      <button id="viewHistory" data-view="history">History &amp; Archive</button>
+    </nav>
     <div class="top-actions">
       <button id="dndBtn" class="btn" onclick="doAction('toggle_dnd','')">🔕 Do Not Disturb (P0 only)</button>
       <button id="themeBtn" class="btn" onclick="toggleTheme()">Daylight</button>
     </div>
   </header>
   <section id="inboxSection" class="inbox"></section>
-  <div class="main">
+  <div id="focusView" class="main view-root">
     <aside id="queuePane" class="queue"></aside>
     <main id="detailPane" class="detail"></main>
   </div>
+  <div id="boardView" class="view-root hidden"></div>
+  <div id="historyView" class="view-root hidden"></div>
 </div>
 <div id="drawerBg" class="drawer-bg" onclick="closeDrawer()"></div>
 <aside id="docDrawer" class="drawer" aria-hidden="true">
@@ -334,7 +368,20 @@ function resultCard(c){
   return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
 }
 function kindPill(c){const k=esc(c.kind||'CHORE');return `<span class="pill kind-pill kind-${k}">${k}</span>`}
+let ACTIVE_VIEW='focus';
+let ARCHIVE_FILTER={kind:'',project:'',q:''};
+let ARCHIVE_ROWS=[];
+function boardStatus(c){if(c.status==='done')return 'done';if(c.status==='blocked')return 'blocked';if(c.status==='needs_review'||c.status==='merging'||c.status==='resolving_conflict')return c.status==='needs_review'?'review':'running';if(c.status==='awaiting_approval')return 'approval';return c.status==='running'||c.status==='failed'?'running':'approval'}
+function compactBoardTime(c){const n=Number(c.updated_at||0);if(!n)return '';const d=new Date(n<100000000000?n*1000:n);const pad=v=>String(v).padStart(2,'0');return `${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`}
 function compactTime(c){const n=Number(c.updated_at||0);if(!n)return '';const d=new Date(n<100000000000?n*1000:n);const pad=v=>String(v).padStart(2,'0');const short=`${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;return `<span class="q-id" title="${esc(d.toISOString())} · updated ${Math.max(0,Math.floor((Date.now()-d.getTime())/1000))}s ago">${short}</span>`}
+function boardCard(c){const k=esc(c.kind||'CHORE');return `<article class="k-card kind-${k}" data-card-id="${esc(c.id)}" onclick="selectFromBoard('${esc(c.id)}')"><div class="k-top"><span class="q-id">${esc(c.id)}</span>${priorityBadge(c.priority)}${kindPill(c)}</div><div class="k-title">${esc(c.title)}</div><div class="k-meta"><span class="k-time">${compactBoardTime(c)}</span>${statusPill(c)}</div></article>`}
+function renderBoard(){const el=document.getElementById('boardView');const cols=[['approval','Awaiting Approval'],['running','Running'],['review','Needs Review'],['blocked','Blocked'],['done','Done']];const done=STATE.cards.filter(c=>boardStatus(c)==='done').length;const pct=STATE.cards.length?Math.round(done/STATE.cards.length*100):0;el.innerHTML=`<div class="board-view"><div class="board-progress"><i style="width:${pct}%"></i></div>`+cols.map(([key,label])=>{const cards=STATE.cards.filter(c=>boardStatus(c)===key);return `<section class="k-col" data-column="${key}"><div class="k-col-head"><span>${label}</span><span class="k-count">${cards.length}</span></div>${cards.map(boardCard).join('')||'<div class="q-meta">No cards</div>'}</section>`}).join('')+'</div>'}
+function selectFromBoard(id){SELECTED_ID=id;setActiveView('focus')}
+async function fetchArchive(){const p=new URLSearchParams();if(ARCHIVE_FILTER.kind)p.set('kind',ARCHIVE_FILTER.kind);if(ARCHIVE_FILTER.project)p.set('project',ARCHIVE_FILTER.project);if(ARCHIVE_FILTER.q)p.set('q',ARCHIVE_FILTER.q);try{const r=await fetch('/api/archive?'+p.toString(),{cache:'no-store'});if(r.ok){const d=await r.json();ARCHIVE_ROWS=d.cards||[]}}catch{ARCHIVE_ROWS=[]}renderHistory()}
+function historyTime(c){const n=Number(c.updated_at||0);if(!n)return '—';const d=new Date(n<100000000000?n*1000:n);return d.toLocaleString([],{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
+function renderHistory(){const el=document.getElementById('historyView');const projects=[...new Set((STATE.projects||[]).map(p=>p.id||p.project_id||p.name).filter(Boolean))];const kinds=['SPIKE','FEAT','BUG','RCA','REVIEW','CHORE'];el.innerHTML=`<div class="history-view"><div class="hist-toolbar"><input id="archiveSearch" type="search" placeholder="Search title, ID, or description" value="${esc(ARCHIVE_FILTER.q)}" oninput="ARCHIVE_FILTER.q=this.value;clearTimeout(window.__archiveTimer);window.__archiveTimer=setTimeout(fetchArchive,180)"><select id="archiveKind" onchange="ARCHIVE_FILTER.kind=this.value;fetchArchive()"><option value="">All kinds</option>${kinds.map(k=>`<option ${ARCHIVE_FILTER.kind===k?'selected':''} value="${k}">${k}</option>`).join('')}</select><select id="archiveProject" onchange="ARCHIVE_FILTER.project=this.value;fetchArchive()"><option value="">All projects</option>${projects.map(p=>`<option ${ARCHIVE_FILTER.project===p?'selected':''} value="${esc(p)}">${esc(p)}</option>`).join('')}</select></div><div class="hist-table-wrap"><table class="hist-table"><thead><tr><th>ID</th><th>Kind</th><th>Title</th><th>Status</th><th>Last Active / Done At</th><th>Commit SHA / PR</th><th>Action</th></tr></thead><tbody>${ARCHIVE_ROWS.map(c=>{const res=c.result||{};const status=c.status==='done'?'Done':'Auto-Archived (72h idle)';return `<tr><td class="q-id">${esc(c.id)}</td><td>${kindPill(c)}</td><td>${esc(c.title)}</td><td>${esc(status)}</td><td>${historyTime(c)}</td><td>${esc(res.commit_sha||'—')}${c.pr_url?` / <a href="${esc(c.pr_url)}" target="_blank">PR</a>`:''}</td><td><button class="hist-link" onclick="openArchiveCard('${esc(c.id)}')">Inspect</button></td></tr>`}).join('')||'<tr><td colspan="7" class="q-meta">No archived cards</td></tr>'}</tbody></table></div></div>`}
+function openArchiveCard(id){SELECTED_ID=id;setActiveView('focus');openDrawer(id)}
+function setActiveView(view){if(!['focus','board','history'].includes(view))view='focus';ACTIVE_VIEW=view;try{localStorage.setItem('hugin-view',view)}catch{}try{if(typeof location!=="undefined")location.hash=view}catch{}document.querySelectorAll('.view-switcher button').forEach(b=>{if(b.classList&&b.classList.toggle)b.classList.toggle('active',b.dataset.view===view)});['focus','board','history'].forEach(name=>{const el=document.getElementById(name+'View');if(el){if(el.classList&&el.classList.toggle)el.classList.toggle('hidden',view!==name);else el.style.display=view===name?'':'none'}});if(view==='board')renderBoard();if(view==='history'){renderHistory();fetchArchive()}}
 function lifecycle(c){const steps=['queued','running','review','done'];let i=c.status==='done'?3:c.status==='needs_review'||c.status==='merging'||c.status==='resolving_conflict'?2:c.status==='running'?1:0;return `<span class="q-meta">${steps.map((s,n)=>`<span class="pill ${n<=i?'pill-deep':'pill-muted'}">${n<i?'✓ ':''}${esc(s)}</span>`).join(' › ')}</span>`}
 function renderDetail(){
   const el=document.getElementById('detailPane');
@@ -363,6 +410,7 @@ function renderAll(){
   const d=document.getElementById('dndBtn');
   if(d){d.className=STATE.dnd_mode?'btn btn-warn':'btn';d.textContent=STATE.dnd_mode?'🔕 Do Not Disturb (P0 only)':'🔕 Do Not Disturb (P0 only)'}
   updateAttentionProtocol();renderInbox();renderQueue();renderDetail();
+  if(ACTIVE_VIEW==='board')renderBoard();
 }
 const LIVE_REFRESH_SECONDS = 2;
 const es=new EventSource('/events');
@@ -370,7 +418,12 @@ es.onopen=()=>{const label=document.getElementById('sseLabel');if(label)label.te
 es.onerror=()=>{const label=document.getElementById('sseLabel');if(label)label.textContent='Live Polling'};
 es.addEventListener('state',ev=>{try{const d=JSON.parse(ev.data);if(d.toast)showToast(d.toast)}catch{}refreshState().catch(()=>{})});
 initTheme();
+document.querySelectorAll('.view-switcher button').forEach(b=>b.addEventListener('click',()=>setActiveView(b.dataset.view)));
+if(window.addEventListener)window.addEventListener('hashchange',()=>setActiveView(location.hash.slice(1)));
 document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeDrawer()});
+let initialView='focus';let hashView='';try{if(typeof location!=="undefined")hashView=location.hash.slice(1)}catch{}try{initialView=localStorage.getItem('hugin-view')||hashView||'focus'}catch{initialView=hashView||'focus'}
+if(hashView)initialView=hashView;
+setActiveView(initialView);
 refreshState().catch(()=>{});
 setInterval(()=>refreshState().catch(()=>{}),LIVE_REFRESH_SECONDS*1000);
 </script>
