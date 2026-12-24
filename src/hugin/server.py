@@ -23,21 +23,21 @@ SSE_KEEPALIVE_SECONDS = 25.0
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_PROMPTS = [
-    ("prompts/rca.md", "prompts/rca.md (RCA 追根到底 · 全仓 + AWS/k8s/Humio/OpsRamp)"),
-    ("prompts/implement.md", "prompts/implement.md (常规实现 / 修复)"),
-    ("prompts/draft.md", "prompts/draft.md (快速 Draft / Spike 试错)"),
-    ("prompts/review.md", "prompts/review.md (防御性 Review / 风险审计)"),
-    ("prompts/research.md", "prompts/research.md (技术调研 · 方案对比)"),
+    ("prompts/rca.md", "prompts/rca.md (RCA · Full workspace + AWS/k8s/Humio/OpsRamp)"),
+    ("prompts/implement.md", "prompts/implement.md (Implementation / Fix)"),
+    ("prompts/draft.md", "prompts/draft.md (Fast Draft / Spike)"),
+    ("prompts/review.md", "prompts/review.md (Defensive Review / Risk Audit)"),
+    ("prompts/research.md", "prompts/research.md (Technical Research / Options Comparison)"),
 ]
 
 DEFAULT_ISOLATIONS = [
-    ("ovnfs_ephemeral", "ovnfs_ephemeral (虚拟隔离区 · Done 后自动清理)"),
-    ("ovnfs_mergeable", "ovnfs_mergeable (虚拟隔离区 · 可审阅合并)"),
-    ("host_direct", "host_direct (宿主直跑 · 无 CoW 隔离)"),
+    ("ovnfs_ephemeral", "ovnfs_ephemeral (virtual isolation · auto-clean after Done)"),
+    ("ovnfs_mergeable", "ovnfs_mergeable (virtual isolation · reviewable merge)"),
+    ("host_direct", "host_direct (run on host · no CoW isolation)"),
 ]
 
 DASHBOARD_HTML = r"""<!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -127,26 +127,26 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="brand">
       <span class="dot"></span>
       <span>Hugin</span>
-      <span id="sseLabel" style="font-size:11px;color:var(--muted);font-weight:400;">SSE 已连接</span>
+      <span id="sseLabel" style="font-size:11px;color:var(--muted);font-weight:400;">SSE Connected</span>
     </div>
     <div class="top-actions">
-      <button class="btn btn-primary" onclick="toggleNewForm()">+ 新建任务</button>
-      <button id="dndBtn" class="btn" onclick="doAction('toggle_dnd','')">🔕 勿扰 (仅 P0)</button>
-      <button class="btn" onclick="toggleTheme()">明 / 暗主题</button>
+      <button class="btn btn-primary" onclick="toggleNewForm()">+ New Task</button>
+      <button id="dndBtn" class="btn" onclick="doAction('toggle_dnd','')">🔕 Do Not Disturb (P0 only)</button>
+      <button class="btn" onclick="toggleTheme()">Light / Dark Theme</button>
     </div>
   </header>
   <section id="newCardForm" class="new-form">
     <div class="inbox-controls">
-      <input id="newTitle" class="field-in" style="flex:2;min-width:240px" placeholder="任务标题（如：RCA 线上 5xx / 修复并发锁）" />
-      <input id="newWs" class="field-in" style="flex:1;min-width:180px" placeholder="Workspace 目录（留空默认 server 目录）" />
+      <input id="newTitle" class="field-in" style="flex:2;min-width:240px" placeholder="Task title (e.g. RCA production 5xx / fix race condition)" />
+      <input id="newWs" class="field-in" style="flex:1;min-width:180px" placeholder="Workspace directory (leave blank for server directory)" />
     </div>
-    <textarea id="newDesc" class="field-in" rows="2" placeholder="详细说明 / Ticket 线索 / 报错堆栈 / 排查起点..."></textarea>
+    <textarea id="newDesc" class="field-in" rows="2" placeholder="Details / ticket links / error stack / starting point..."></textarea>
     <div class="inbox-controls">
       <label class="sel-wrap">Preset <select id="newPreset"></select></label>
       <label class="sel-wrap">Playbook <select id="newPrompt"></select></label>
-      <label class="sel-wrap">隔离 <select id="newIso"></select></label>
-      <button class="btn btn-primary" onclick="submitNewCard()">创建并进入审批</button>
-      <button class="btn" onclick="toggleNewForm()">取消</button>
+      <label class="sel-wrap">Isolation <select id="newIso"></select></label>
+      <button class="btn btn-primary" onclick="submitNewCard()">Create and submit for approval</button>
+      <button class="btn" onclick="toggleNewForm()">Cancel</button>
     </div>
   </section>
   <section id="inboxSection" class="inbox"></section>
@@ -201,13 +201,13 @@ function updateAttentionProtocol(){
 }
 function renderInbox(){
   const el=document.getElementById('inboxSection');const pending=STATE.cards.filter(c=>c.status==='awaiting_approval');
-  if(!pending.length){el.innerHTML=`<div class="inbox-head" style="margin:0"><div class="inbox-title">Decision Inbox <span class="pill pill-ok">0 待批</span></div></div>`;return}
-  el.innerHTML=`<div class="inbox-head"><div class="inbox-title">Decision Inbox <span class="pill pill-p1">${pending.length} 待批</span></div></div><div class="inbox-list">`+pending.map(c=>{
+  if(!pending.length){el.innerHTML=`<div class="inbox-head" style="margin:0"><div class="inbox-title">Decision Inbox <span class="pill pill-ok">0 Pending</span></div></div>`;return}
+  el.innerHTML=`<div class="inbox-head"><div class="inbox-title">Decision Inbox <span class="pill pill-p1">${pending.length} Pending</span></div></div><div class="inbox-list">`+pending.map(c=>{
     const d=getDraft(c);
     const pO=STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${d.preset===v?'selected':''}>${esc(l)}${v===c.recommended_preset?' ★':''}</option>`).join('');
     const prO=STATE.prompts.map(([v,l])=>`<option value="${esc(v)}" ${d.inject_prompt===v?'selected':''}>${esc(l)}${v===c.recommended_prompt?' ★':''}</option>`).join('');
     const iO=STATE.isolations.map(([v,l])=>`<option value="${esc(v)}" ${d.isolation===v?'selected':''}>${esc(l)}${v===c.recommended_isolation?' ★':''}</option>`).join('');
-    return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div><span class="pill ${c.priority==='P0'?'pill-p0':'pill-p1'}">${esc(c.priority)}</span> <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">隔离 <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="附言 (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">批准并派发</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">驳回</button></div></div>`;
+    return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div><span class="pill ${c.priority==='P0'?'pill-p0':'pill-p1'}">${esc(c.priority)}</span> <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">Isolation <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="Comment (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">Approve and dispatch</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">Reject</button></div></div>`;
   }).join('')+`</div>`;
 }
 function renderQueueGroup(title, items){
@@ -225,22 +225,22 @@ function renderQueue(){
   const active=roots.filter(c=>c.status==='running'||c.status==='failed');
   const blocked=roots.filter(c=>c.status==='blocked');
   const done=roots.filter(c=>c.status==='done');
-  el.innerHTML=renderQueueGroup('待审阅 (Needs Review)',review)+renderQueueGroup('进行中 / 失败',active)+renderQueueGroup('Blocked (已暂停 omp)',blocked)+renderQueueGroup('已完成 (Done)',done);
+  el.innerHTML=renderQueueGroup('Needs Review',review)+renderQueueGroup('Running / Failed',active)+renderQueueGroup('Blocked (OMP paused)',blocked)+renderQueueGroup('Done',done);
 }
 function renderDetail(){
   const el=document.getElementById('detailPane');
   const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
-  if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">暂无卡片，点击右上角「+ 新建任务」开始。</div>';return}
+  if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards. Click “+ New Task” in the top-right to begin.</div>';return}
   const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div>${esc(t.text)}</div></div>`).join('');
-  const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>完整输出 / 报告</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'刷新报告':'加载完整报告'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
-  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked 原因：</strong>${esc(c.blocked_reason||'无')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="输入解除 Block 的新信息，将自动 resume 原 omp session..." /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">解除 Block 并 Resume</button></div></div>`:'';
-  const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="写明卡在哪里（提交后会立即停止后台 omp）..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">确认移入 Blocked</button></div></div>`:'';
-  const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> 重置隔离区</label><input id="respawnNote" class="comment-in" placeholder="交接提示..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">执行 Respawn</button></div></div>`:'';
-  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div><div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="追加高信任人类说明 (trust=high)..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">发送</button></div>`;
+  const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Full output / report</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'Refresh report':'Load full report'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
+  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong>${esc(c.blocked_reason||'None')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="Enter new information to unblock and resume the original OMP session..." /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock and resume</button></div></div>`:'';
+  const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="Explain where the card is blocked (this will stop the background OMP worker)..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">Confirm Blocked</button></div></div>`:'';
+  const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
+  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div><div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="Add a high-trust human note (trust=high)..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">Send</button></div>`;
 }
 function renderAll(){
   const d=document.getElementById('dndBtn');
-  if(d){d.className=STATE.dnd_mode?'btn btn-warn':'btn';d.textContent=STATE.dnd_mode?'🔕 勿扰中 (仅 P0)':'🔕 勿扰 (仅 P0)'}
+  if(d){d.className=STATE.dnd_mode?'btn btn-warn':'btn';d.textContent=STATE.dnd_mode?'🔕 Do Not Disturb (P0 only)':'🔕 Do Not Disturb (P0 only)'}
   updateAttentionProtocol();renderInbox();renderQueue();renderDetail();
 }
 const es=new EventSource('/events');

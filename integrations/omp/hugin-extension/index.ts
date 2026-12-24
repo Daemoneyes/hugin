@@ -2,7 +2,7 @@
  * Hugin thin OMP Extension — registers `/hugin` (open Dashboard) and `/hugin status` (compact summary).
  */
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 
 const HUGIN_URL = process.env.HUGIN_URL || "http://127.0.0.1:18765";
 
@@ -42,6 +42,42 @@ async function fetchState(): Promise<BoardState | null> {
   }
 }
 
+/** Start the server detached and wait until it answers, so the dashboard never loads a dead port. */
+async function startServer(): Promise<boolean> {
+  const child = spawn("hugin", ["serve", "--live"], { detached: true, stdio: "ignore" });
+  // A missing `hugin` binary is reported here; unhandled, it would crash the host.
+  child.on("error", () => {});
+  child.unref();
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await Bun.sleep(250);
+    if (await fetchState()) return true;
+  }
+  return false;
+}
+
+function run(file: string, args: string[]): Promise<string> {
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  execFile(file, args, { timeout: 10_000 }, (error, stdout) => {
+    // `tern browser` explains failures as JSON on stdout.
+    if (error) reject(new Error(stdout.trim() || error.message));
+    else resolve(stdout);
+  });
+  return promise;
+}
+
+/** Open the dashboard: docked beside this pane in Tern's built-in browser, else the system browser. */
+async function openDashboard(): Promise<void> {
+  const pane = process.env.TERN_PANE;
+  if (!pane) {
+    await run("open", [HUGIN_URL]);
+    return;
+  }
+  const op = { op: "open", owner: Number(pane), url: HUGIN_URL, how: "beside" };
+  const { ok } = JSON.parse(await run("tern", ["browser", JSON.stringify(op)])) as { ok: { block: number } };
+  // Blocks opened through automation stay script-driven until released to the user.
+  await run("tern", ["browser", JSON.stringify({ op: "release", block: ok.block })]);
+}
+
 export default function registerHuginExtension(pi: ExtensionApi): void {
   pi.registerCommand("hugin", {
     description: "Open Hugin Dashboard (`/hugin`) or show board summary (`/hugin status`)",
@@ -66,22 +102,17 @@ export default function registerHuginExtension(pi: ExtensionApi): void {
         return;
       }
 
-      if (!state) {
-        try {
-          const child = spawn("hugin", ["serve", "--live"], { detached: true, stdio: "ignore" });
-          child.unref();
-        } catch {
-          // User can start manually if hugin is not on PATH
-        }
+      if (!state && !(await startServer())) {
+        ctx.ui?.notify?.(`Hugin server did not start at ${HUGIN_URL}. Run \`hugin serve --live\`.`, "error");
+        return;
       }
 
-      const opener = process.env.TERN_PANE ? ["tern", "browser", "open", HUGIN_URL] : ["open", HUGIN_URL];
       try {
-        const p = spawn(opener[0], opener.slice(1), { detached: true, stdio: "ignore" });
-        p.unref();
+        await openDashboard();
         ctx.ui?.notify?.(`Opened Hugin Dashboard: ${HUGIN_URL}`, "info");
-      } catch {
-        ctx.ui?.notify?.(`Open Hugin Dashboard at ${HUGIN_URL}`, "info");
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        ctx.ui?.notify?.(`Could not open ${HUGIN_URL}: ${reason}`, "error");
       }
     },
   });

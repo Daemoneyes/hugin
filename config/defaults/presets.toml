@@ -2,7 +2,7 @@
 # Thinking level is left to OMP's `defaultThinkingLevel: auto`.
 
 [presets.cheap]
-label = "cheap (低成本 · mai-2-flash)"
+label = "cheap (low cost · mai-2-flash)"
 harness = "omp"
 default_model = "github-copilot/mai-code-2-flash"
 smol_model = "github-copilot/mai-code-2-flash"
@@ -10,7 +10,7 @@ slow_model = "github-copilot/claude-sonnet-5.6"
 plan_model = "github-copilot/gemini-helium"
 
 [presets.standard]
-label = "standard (标准主力 · sonnet-5.6)"
+label = "standard (balanced · sonnet-5.6)"
 harness = "omp"
 default_model = "github-copilot/claude-sonnet-5.6"
 smol_model = "github-copilot/mai-code-2-flash"
@@ -18,7 +18,7 @@ slow_model = "github-copilot/gpt-6.2"
 plan_model = "github-copilot/gemini-4-neon-1m"
 
 [presets.deep]
-label = "deep (高复杂度 · neon-1m + opus-5.6)"
+label = "deep (high complexity · neon-1m + opus-5.6)"
 harness = "omp"
 default_model = "github-copilot/gemini-4-neon-1m"
 smol_model = "github-copilot/mai-code-2-flash"

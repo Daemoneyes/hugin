@@ -14,6 +14,15 @@ from hugin.service import (
 )
 
 
+def test_dashboard_is_english() -> None:
+    from hugin.server import DASHBOARD_HTML, DEFAULT_ISOLATIONS, DEFAULT_PROMPTS
+
+    assert '<html lang="en"' in DASHBOARD_HTML
+    assert not any("\u3400" <= char <= "\u9fff" for char in DASHBOARD_HTML)
+    assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_PROMPTS)
+    assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_ISOLATIONS)
+
+
 def test_cross_platform_service_renderers(tmp_path: Path) -> None:
     argv = build_serve_argv(
         python_exe="/usr/bin/python3",
