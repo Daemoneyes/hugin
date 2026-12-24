@@ -88,3 +88,64 @@ def test_e2e_report_is_shown_once_collapsed_expanded_and_raw(tmp_path: Path) -> 
     # The result sits above the timeline, and the timeline never embeds the report.
     timeline = out["expanded"].split('class="timeline"', 1)[1]
     assert "MARKER" not in timeline and "Ready for review: ok" in timeline
+
+
+_SCENARIO_MARKDOWN = """
+(async () => {
+  await settle();
+  const detail = () => elements.detailPane.innerHTML;
+  const collapsed = detail();
+  toggleBrief('HUG-1');
+  await settle();
+  const expanded = detail();
+  process.stdout.write(JSON.stringify({collapsed, expanded}));
+})();
+"""
+
+
+def test_e2e_detail_renders_safe_markdown_and_collapses_long_brief(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard script")
+    script = DASHBOARD_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    runner = tmp_path / "dashboard_markdown.js"
+    runner.write_text(_HARNESS + script + _SCENARIO_MARKDOWN, encoding="utf-8")
+    card = {
+        "id": "HUG-1",
+        "title": "Markdown detail",
+        "priority": "P1",
+        "status": "needs_review",
+        "preset": "standard",
+        "isolation": "ovnfs_mergeable",
+        "updated_at": 1.0,
+        "description": "# Raw brief",
+        "description_html": "<p><strong>bold</strong> <a href=\"https://example.com/brief\">docs</a></p>",
+        "description_long": True,
+        "timeline": [{
+            "actor": "Worker",
+            "kind": "ai",
+            "trust": "medium",
+            "text": "raw timeline",
+            "text_html": "<table><tbody><tr><td><code>x</code></td></tr></tbody></table><pre><code>&lt;script&gt;safe&lt;/script&gt;</code></pre><p><a href=\"https://example.com/timeline\">docs</a></p>",
+        }],
+    }
+    state = {"cards": [card], "presets": [], "prompts": [], "isolations": [], "dnd_mode": False}
+
+    proc = subprocess.run(
+        [node, str(runner)],
+        input=json.dumps({"state": state, "report": {"ok": True, "content": "", "html": ""}}),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=NODE_TIMEOUT_SECONDS,
+    )
+    out = json.loads(proc.stdout)
+
+    assert 'brief-clamped' in out["collapsed"]
+    assert "Show full brief ▾" in out["collapsed"]
+    assert 'class="brief md"' in out["expanded"]
+    assert "Collapse brief ▴" in out["expanded"]
+    assert "<strong>bold</strong>" in out["collapsed"]
+    assert "<table>" in out["collapsed"]
+    assert "<pre><code>" in out["collapsed"]
+    assert "<script" not in out["collapsed"]
