@@ -13,3 +13,15 @@ Feature: Card detail layout
       | width |
       | 1280  |
       | 900   |
+
+  Scenario Outline: The slide-over drawer fits at common and wide viewport widths
+    Given a selected card with a markdown report
+    When the dashboard is shown in a <width> by 800 window
+    And the document drawer is opened
+    Then the drawer is 68vw wide with a 1180px maximum
+    And neither the page nor the drawer scrolls horizontally
+
+    Examples:
+      | width |
+      | 1280  |
+      | 900   |

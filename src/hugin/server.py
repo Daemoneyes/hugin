@@ -50,23 +50,41 @@ DEFAULT_ISOLATIONS = [
 ]
 
 DASHBOARD_HTML = r"""<!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="midnight">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Hugin</title>
-<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%2322c55e'/%3E%3C/svg%3E" />
+<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23312e81'/%3E%3Cstop offset='1' stop-color='%230f172a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M13.5 5L19.8 4.6 28.8 8 27 9.6 20.8 10.2 23.2 11.4 18.6 12.6 19.6 16.8 15.2 21.8 10 27.2 8.2 25.4 12 20.2 4 17.6 9.8 15.2 5.4 11.8 11.8 11 12.8 7.4Z' fill='%23f8fafc'/%3E%3Cpolygon points='15.4,7 19.4,7.5 18.2,9.2 15.8,8.6' fill='%231e1b4b'/%3E%3C/svg%3E" />
 <style>
   :root {
-    --bg:#0f1117;--surface:#161922;--surface-2:#1d2230;--border:#282f42;--fg:#e6eaf2;--muted:#8b95ad;
-    --p0:#ef4444;--p0-bg:rgba(239,68,68,.12);--p1:#f59e0b;--p1-bg:rgba(245,158,11,.12);
-    --deep:#3b82f6;--deep-bg:rgba(59,130,246,.13);--ok:#22c55e;--ok-bg:rgba(34,197,94,.12);--accent:#60a5fa;
+    --bg:#0b0e14;--surface:#121722;--surface-2:#171d29;--border:#293247;--fg:#e6eaf2;--muted:#929db3;
+    --p0:#fb7185;--p0-bg:rgba(251,113,133,.12);--p1:#fb923c;--p1-bg:rgba(251,146,60,.12);
+    --deep:#60a5fa;--deep-bg:rgba(96,165,250,.13);--ok:#4ade80;--ok-bg:rgba(74,222,128,.12);--accent:#818cf8;
     --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,"PingFang SC",sans-serif;
   }
-  [data-theme="light"] {
-    --bg:#f4f6fa;--surface:#ffffff;--surface-2:#f0f3f9;--border:#dde3ee;--fg:#182032;--muted:#64748b;--accent:#2563eb;
+  [data-theme="daylight"] {
+    --bg:#f4f6fa;--surface:#ffffff;--surface-2:#f0f3f9;--border:#dde3ee;--fg:#182032;--muted:#64748b;--accent:#4f46e5;
   }
+  .brand-mark{width:28px;height:28px;display:block;filter:drop-shadow(0 4px 8px rgba(49,46,129,.24))}
+  .live-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);font-size:11px;color:var(--muted)}
+  .live-pill i{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .q-item,.detail-head,.card-box,.inbox-card,.tl-item,.reply-bar{box-shadow:0 6px 18px rgba(2,6,23,.10),inset 0 1px 0 rgba(255,255,255,.035)}
+  .q-item,.detail-head,.card-box,.inbox-card,.tl-item{transition:border-color .14s,box-shadow .14s,transform .14s}
+  .q-item:hover,.card-box:hover,.inbox-card:hover,.tl-item:hover{transform:translateY(-1px)}
+  .q-item.kind-SPIKE{border-left-color:#a855f7}.q-item.kind-FEAT{border-left-color:#22c55e}.q-item.kind-BUG{border-left-color:#fb7185}.q-item.kind-RCA{border-left-color:#fb923c}.q-item.kind-REVIEW{border-left-color:#60a5fa}.q-item.kind-CHORE{border-left-color:#94a3b8}
+  .detail-head.active-card,.card-box.blocked-card{background-image:radial-gradient(circle at 5% 0%,rgba(129,140,248,.16),transparent 38%)}
+  .detail-body{max-width:980px;width:100%;margin:0 auto}
+  .kind-pill{font-weight:700}.kind-SPIKE{color:#c4b5fd}.kind-FEAT{color:#86efac}.kind-BUG{color:#fda4af}.kind-RCA{color:#fdba74}.kind-REVIEW{color:#93c5fd}.kind-CHORE{color:#cbd5e1}
+  [data-theme="daylight"] .kind-SPIKE{color:#7e22ce}[data-theme="daylight"] .kind-FEAT{color:#15803d}[data-theme="daylight"] .kind-BUG{color:#be123c}[data-theme="daylight"] .kind-RCA{color:#c2410c}[data-theme="daylight"] .kind-REVIEW{color:#1d4ed8}[data-theme="daylight"] .kind-CHORE{color:#475569}
+  .drawer-bg{position:fixed;inset:0;background:rgba(2,6,23,.42);opacity:0;pointer-events:none;transition:opacity .18s;z-index:40}
+  .drawer-bg.open{opacity:1;pointer-events:auto}
+  .drawer{position:fixed;top:0;right:0;height:100%;width:68vw;max-width:1180px;background:var(--surface);border-left:1px solid var(--border);box-shadow:-18px 0 44px rgba(2,6,23,.28);transform:translateX(100%);transition:transform .22s ease;z-index:41;display:flex;flex-direction:column}
+  .drawer.open{transform:none}.drawer-head{height:52px;padding:8px 12px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px}.drawer-wrap{flex:1;min-height:0;display:grid;grid-template-columns:190px minmax(0,1fr)}
+  .drawer-toc{border-right:1px solid var(--border);overflow-y:auto;padding:12px}.drawer-toc a{display:block;color:var(--muted);text-decoration:none;padding:4px 6px;border-radius:5px}.drawer-toc a:hover{color:var(--fg);background:var(--surface-2)}
+  .drawer-body{overflow-y:auto;padding:18px 24px}.drawer-body .md{max-width:980px;margin:0 auto}.drawer-foot{padding:8px 12px;border-top:1px solid var(--border);color:var(--muted);font-size:11px}
+  .drawer-copy{min-width:64px}@media(max-width:900px){.drawer{width:68vw}.drawer-wrap{grid-template-columns:1fr}.drawer-toc{display:none}.drawer-body{padding:14px}}
   *{box-sizing:border-box}
   html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:13px;line-height:1.45}
   button,select,input,textarea{font-family:inherit;font-size:12px;color:var(--fg)}
@@ -170,13 +188,13 @@ DASHBOARD_HTML = r"""<!doctype html>
 <div class="app">
   <header class="topbar">
     <div class="brand">
-      <span class="dot"></span>
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-label="R2 Nordic Raven"><defs><linearGradient id="brandg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#312e81"/><stop offset="1" stop-color="#0f172a"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#brandg)"/><path d="M13.5 5L19.8 4.6 28.8 8 27 9.6 20.8 10.2 23.2 11.4 18.6 12.6 19.6 16.8 15.2 21.8 10 27.2 8.2 25.4 12 20.2 4 17.6 9.8 15.2 5.4 11.8 11.8 11 12.8 7.4Z" fill="#f8fafc"/><polygon points="15.4,7 19.4,7.5 18.2,9.2 15.8,8.6" fill="#1e1b4b"/></svg>
       <span>Hugin</span>
-      <span id="sseLabel" style="font-size:11px;color:var(--muted);font-weight:400;">SSE Connected</span>
+      <span id="sseLabel" class="live-pill"><i></i><span>Live</span></span>
     </div>
     <div class="top-actions">
       <button id="dndBtn" class="btn" onclick="doAction('toggle_dnd','')">🔕 Do Not Disturb (P0 only)</button>
-      <button class="btn" onclick="toggleTheme()">Light / Dark Theme</button>
+      <button id="themeBtn" class="btn" onclick="toggleTheme()">Daylight</button>
     </div>
   </header>
   <section id="inboxSection" class="inbox"></section>
@@ -185,6 +203,12 @@ DASHBOARD_HTML = r"""<!doctype html>
     <main id="detailPane" class="detail"></main>
   </div>
 </div>
+<div id="drawerBg" class="drawer-bg" onclick="closeDrawer()"></div>
+<aside id="docDrawer" class="drawer" aria-hidden="true">
+  <div class="drawer-head"><div id="drawerTitle" class="detail-title">Document</div><div><button class="btn drawer-copy" onclick="copyDrawerRaw()">Copy</button><button class="btn" onclick="toggleDrawerRaw()" id="drawerRawBtn">Raw Markdown</button><button class="btn" onclick="closeDrawer()" aria-label="Close drawer">×</button></div></div>
+  <div class="drawer-wrap"><nav id="drawerToc" class="drawer-toc"></nav><div id="drawerBody" class="drawer-body"></div></div>
+  <div id="drawerFoot" class="drawer-foot"></div>
+</aside>
 <div id="toast" class="toast"></div>
 <script>
 let STATE = null, SELECTED_ID = null, RESPAWN_OPEN_ID = null, BLOCK_OPEN_ID = null;
@@ -193,14 +217,23 @@ const BRIEF_OPEN = new Set();
 const INBOX_DRAFTS = {};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function showToast(m){if(!m)return;const e=document.getElementById('toast');e.textContent=m;e.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove('show'),2500)}
-function toggleTheme(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark'}
+function toggleTheme(){const next=document.documentElement.dataset.theme==='daylight'?'midnight':'daylight';applyTheme(next)}
+function applyTheme(theme){document.documentElement.dataset.theme=theme;try{localStorage.setItem('hugin-theme',theme)}catch{}const b=document.getElementById('themeBtn');if(b)b.textContent=theme==='daylight'?'Midnight Slate':'Daylight';if(window.__drawerOpen)renderDrawer()}
+function initTheme(){let theme='midnight';try{theme=localStorage.getItem('hugin-theme')||'midnight'}catch{}applyTheme(theme)}
+let DRAWER_RAW=false,DRAWER_REPORT=null,DRAWER_CARD=null;
+function sanitizeSvg(html){return String(html).replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/\s(?:on\w+)\s*=\s*(['"]).*?\1/gi,'').replace(/javascript:/gi,'')}
+function openDrawer(id){const c=STATE.cards.find(x=>x.id===id)||STATE.cards[0];if(!c)return;DRAWER_CARD=c;DRAWER_REPORT=c.last_output_path?reportUi(id).report:null;if(!DRAWER_REPORT&&c.last_output_path)loadReport(id,reportKey(c),true);const d=document.getElementById('docDrawer'),b=document.getElementById('drawerBg');d.classList.add('open');b.classList.add('open');d.setAttribute('aria-hidden','false');window.__drawerOpen=true;renderDrawer();}
+function closeDrawer(){const d=document.getElementById('docDrawer'),b=document.getElementById('drawerBg');d.classList.remove('open');b.classList.remove('open');d.setAttribute('aria-hidden','true');window.__drawerOpen=false}
+function toggleDrawerRaw(){DRAWER_RAW=!DRAWER_RAW;renderDrawer()}
+async function copyDrawerRaw(){const text=DRAWER_RAW?(DRAWER_REPORT?.content||''):(DRAWER_REPORT?.content||'');try{await navigator.clipboard.writeText(text);showToast('Copied')}catch{showToast('Copy unavailable')}}
+function renderDrawer(){if(!DRAWER_CARD)return;const c=DRAWER_CARD,body=document.getElementById('drawerBody'),toc=document.getElementById('drawerToc');document.getElementById('drawerTitle').textContent=`${c.id} · ${c.title}`;const raw=DRAWER_REPORT?.content||'';const html=DRAWER_REPORT?.html||'<div class="q-meta">Loading report…</div>';body.innerHTML=DRAWER_RAW?`<pre class="report-pre">${esc(raw)}</pre>`:`<div class="md">${sanitizeSvg(html)}</div>`;const hs=[...body.querySelectorAll('h1,h2,h3,h4,h5,h6')];toc.innerHTML=hs.map((h,i)=>{h.id=h.id||`doc-heading-${i}`;return `<a href="#${h.id}" onclick="document.getElementById('${h.id}')?.scrollIntoView()">${esc(h.textContent)}</a>`}).join('')||'<span class="q-meta">No headings</span>';document.getElementById('drawerFoot').textContent=`${raw?raw.length:0} chars · ${esc(c.kind||'CHORE')} · ${esc(c.status||'')}`;document.getElementById('drawerRawBtn').textContent=DRAWER_RAW?'Rendered view':'Raw Markdown'}
 function priorityClass(p){return p==='P0'?'pill-p0':p==='P1'?'pill-p1':p==='P2'?'pill-p2':p==='P3'?'pill-p3':p==='DEEP'?'pill-deep':'pill-muted'}
 function priorityBadge(p){return `<span class="pill ${priorityClass(p)}">${esc(p)}</span>`}
 async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
 async function refreshState(){const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw new Error(`State refresh failed (${r.status})`);STATE=await r.json();if(!SELECTED_ID&&STATE.cards.length)SELECTED_ID=STATE.cards[0].id;renderAll()}
 const reportUi=id=>REPORT_UI[id]??={open:false,raw:false,key:null,loading:null,report:null};
 const reportKey=c=>`${c.last_output_path}|${c.updated_at}`;
-async function loadReport(id,key){const ui=reportUi(id);ui.loading=key;let report=null;try{const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok)report=await r.json()}catch{}ui.loading=null;ui.key=key;ui.report=report;renderDetail()}
+async function loadReport(id,key){const ui=reportUi(id);ui.loading=key;let report=null;try{const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok)report=await r.json()}catch{}ui.loading=null;ui.key=key;ui.report=report;if(window.__drawerOpen&&DRAWER_CARD?.id===id){DRAWER_REPORT=report;renderDrawer()}renderDetail()}
 function toggleReport(id){const ui=reportUi(id);ui.open=!ui.open;if(!ui.report)ui.key=null;renderDetail()}
 function toggleRawReport(id){const ui=reportUi(id);ui.raw=!ui.raw;renderDetail()}
 function toggleBrief(id){BRIEF_OPEN.has(id)?BRIEF_OPEN.delete(id):BRIEF_OPEN.add(id);renderDetail()}
@@ -223,7 +256,8 @@ function updateAttentionProtocol(){
 }
 function renderInbox(){
   const el=document.getElementById('inboxSection');const pending=STATE.cards.filter(c=>c.status==='awaiting_approval');
-  if(!pending.length){el.innerHTML=`<div class="inbox-head" style="margin:0"><div class="inbox-title">Decision Inbox <span class="pill pill-ok">0 Pending</span></div></div>`;return}
+  if(!pending.length){el.innerHTML='';el.style.display='none';return}
+  el.style.display='block';
   el.innerHTML=`<div class="inbox-head"><div class="inbox-title">Decision Inbox <span class="pill pill-p1">${pending.length} Pending</span></div></div><div class="inbox-list">`+pending.map(c=>{
     const d=getDraft(c);
     const pO=STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${d.preset===v?'selected':''}>${esc(l)}${v===c.recommended_preset?' ★':''}</option>`).join('');
@@ -255,6 +289,7 @@ function mergeBanner(c){
 }
 function doneButtons(c){
   const id=esc(c.id),skipsMerge=canMerge(c)||MERGE_PHASES[c.status];
+  if(c.status==='done')return '<span class="pill pill-ok">Done · read-only</span>';
   const merge=canMerge(c)?`<button class="btn btn-ok" onclick="doAction('merge_done','${id}')">✓ Merge &amp; Done</button>`:'';
   return merge+(skipsMerge?`<button class="btn" title="Mark Done and leave the checkout unmerged" onclick="doAction('force_done','${id}')">Done without merging</button>`:`<button class="btn btn-ok" onclick="doAction('force_done','${id}')">✓ Done</button>`);
 }
@@ -263,7 +298,7 @@ function renderQueueGroup(title, items){
   return `<div class="q-group-title"><span>${esc(title)}</span><span>${items.length}</span></div>`+items.map(c=>{
     const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('${canMerge(c)?'merge_done':'force_done'}','${esc(c.id)}')">✓ ${canMerge(c)?'Merge &amp; Done':'Done'}</button>`:'';
     const blkHint=c.status==='blocked'&&blockedWhy(c)?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(blockedWhy(c))}</div>`:'';
-    return `<div class="q-item ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${MERGE_PHASES[c.status]?c.status:''} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta">${statusPill(c)}${overlapBadge(c)}${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
+    return `<div class="q-item kind-${esc(c.kind||'CHORE')} ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${MERGE_PHASES[c.status]?c.status:''} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta">${statusPill(c)}${overlapBadge(c)}${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
   }).join('');
 }
 function renderQueue(){
@@ -298,13 +333,16 @@ function resultCard(c){
   if(c.last_output_path)buttons+=`<button class="btn" aria-expanded="${open}" title="${esc(c.last_output_path)}" onclick="toggleReport('${id}')">${open?'Hide full report ▾':'Show full report ▸'}</button>`;
   return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
 }
+function kindPill(c){const k=esc(c.kind||'CHORE');return `<span class="pill kind-pill kind-${k}">${k}</span>`}
+function compactTime(c){const n=Number(c.updated_at||0);if(!n)return '';const d=new Date(n<100000000000?n*1000:n);const pad=v=>String(v).padStart(2,'0');const short=`${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;return `<span class="q-id" title="${esc(d.toISOString())} · updated ${Math.max(0,Math.floor((Date.now()-d.getTime())/1000))}s ago">${short}</span>`}
+function lifecycle(c){const steps=['queued','running','review','done'];let i=c.status==='done'?3:c.status==='needs_review'||c.status==='merging'||c.status==='resolving_conflict'?2:c.status==='running'?1:0;return `<span class="q-meta">${steps.map((s,n)=>`<span class="pill ${n<=i?'pill-deep':'pill-muted'}">${n<i?'✓ ':''}${esc(s)}</span>`).join(' › ')}</span>`}
 function renderDetail(){
   const el=document.getElementById('detailPane');
   const prevActive=document.activeElement;
   const savedInput=(prevActive&&el.contains(prevActive)&&prevActive.id&&(prevActive.tagName==='INPUT'||prevActive.tagName==='TEXTAREA'))?{id:prevActive.id,value:prevActive.value,start:prevActive.selectionStart,end:prevActive.selectionEnd}:null;
   const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
   if(!c){el.lastMarkup=null;el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards.</div>';return}
-  const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div class="tl-text md">${t.text_html||`<p>${esc(t.text)}</p>`}</div></div>`).join('');
+  const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>${compactTime(t)} · trust=${esc(t.trust)}</span></div><div class="tl-text md">${t.text_html||`<p>${esc(t.text)}</p>`}</div></div>`).join('');
   const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong> <span style="white-space:pre-wrap">${esc(blockedWhy(c)||'None')}</span></div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="${c.feedback_request?'Answer the question to resume the worker...':'Enter new information to unblock and resume the original OMP session...'}" onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
   const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="Explain where the card is blocked (this will stop the background OMP worker)..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">Confirm Blocked</button></div></div>`:'';
   const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
@@ -313,7 +351,9 @@ function renderDetail(){
   const briefOpen=BRIEF_OPEN.has(c.id);
   const briefClass=c.description_long&&!briefOpen?'brief md brief-clamped':'brief md';
   const brief=c.description?`<div class="${briefClass}">${c.description_html||`<p>${esc(c.description)}</p>`}</div>${c.description_long?`<button class="brief-toggle" aria-expanded="${briefOpen}" onclick="toggleBrief('${esc(c.id)}')">${briefOpen?'Collapse brief ▴':'Show full brief ▾'}</button>`:''}`:'';
-  const markup=`<div class="detail-head"><div class="detail-meta">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div><div class="detail-actions">${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div>${blockForm}${respawnForm}${brief}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="timeline">${tl}</div>${replyBar}`;
+  const actionRow=c.status==='done'?doneButtons(c):`${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button>${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
+  const blockedClass=c.status==='blocked'?'blocked-card':'';
+  const markup=`<div class="detail-head active-card ${blockedClass}"><div class="detail-meta">${priorityBadge(c.priority)}${kindPill(c)}<span class="q-id">${esc(c.id)}</span>${compactTime(c)}${lifecycle(c)}</div><div class="detail-title">${esc(c.title)}</div><div class="detail-body">${brief}</div><div class="detail-actions">${actionRow}</div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="detail-body"><div class="timeline"><div class="q-group-title"><span>Activity</span></div>${tl}</div>${replyBar}</div>`;
   // Live polling re-renders constantly: leaving unchanged markup alone keeps scroll and text selection.
   if(el.lastMarkup===markup)return;
   el.lastMarkup=markup;el.innerHTML=markup;
@@ -329,6 +369,8 @@ const es=new EventSource('/events');
 es.onopen=()=>{const label=document.getElementById('sseLabel');if(label)label.textContent='SSE Connected'};
 es.onerror=()=>{const label=document.getElementById('sseLabel');if(label)label.textContent='Live Polling'};
 es.addEventListener('state',ev=>{try{const d=JSON.parse(ev.data);if(d.toast)showToast(d.toast)}catch{}refreshState().catch(()=>{})});
+initTheme();
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeDrawer()});
 refreshState().catch(()=>{});
 setInterval(()=>refreshState().catch(()=>{}),LIVE_REFRESH_SECONDS*1000);
 </script>

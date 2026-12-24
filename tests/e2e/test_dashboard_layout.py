@@ -59,6 +59,9 @@ setTimeout(() => {
     pageScrollWidth: document.documentElement.scrollWidth,
     detailScrollWidth: detail.scrollWidth,
     detailClientWidth: detail.clientWidth,
+    drawerWidth: (document.querySelector('.drawer')?.getBoundingClientRect().width || 0),
+    drawerScrollWidth: (document.querySelector('.drawer')?.scrollWidth || 0),
+    drawerClientWidth: (document.querySelector('.drawer')?.clientWidth || 0),
     clipped,
     actionsTop: box('.detail-head .detail-actions').top,
     headingBottom: Math.max(box('.detail-title').bottom, box('.detail-head .q-id').bottom),
@@ -79,6 +82,16 @@ def _browser() -> str | None:
             return found
     return MACOS_CHROME if Path(MACOS_CHROME).exists() else None
 
+
+@given("a selected card with a markdown report", target_fixture="state")
+def markdown_drawer_state() -> dict[str, Any]:
+    card = {
+        "id": "HUG-1", "title": "Document drawer", "priority": "P1", "status": "needs_review",
+        "kind": "FEAT", "preset": "standard", "isolation": "ovnfs_mergeable", "updated_at": 1.0,
+        "last_output_path": "/logs/HUG-1/report.md", "description": "A crisp brief",
+        "timeline": [], "result": {"failed": False, "exit_code": 0, "commit_sha": "abc1234", "summary": "ok"},
+    }
+    return {"cards": [card], "presets": [], "prompts": [], "isolations": [], "dnd_mode": False, "open_drawer": True}
 
 @given("a selected card with long commands, URLs, paths and a long brief", target_fixture="state")
 def long_content_state() -> dict[str, Any]:
@@ -120,6 +133,8 @@ def show_dashboard(state: dict[str, Any], width: int, tmp_path: Path) -> dict[st
     # "</" must not terminate the inline fixture script.
     stub = _STUB % json.dumps(state).replace("</", "<\\/")
     page = DASHBOARD_HTML.replace("<script>", stub + "<script>", 1)
+    if state.get("open_drawer"):
+        page = page.replace("setTimeout(() => {", "setTimeout(() => { openDrawer('HUG-1');", 1)
     page = page.replace("</body>", _PROBE % EDGE_TOLERANCE_PIXELS + "</body>", 1)
     path = tmp_path / "dashboard.html"
     path.write_text(page, encoding="utf-8")
@@ -157,6 +172,20 @@ def no_horizontal_scroll(layout: dict[str, Any]) -> None:
 def nothing_clipped(layout: dict[str, Any]) -> None:
     assert layout["clipped"] == []
 
+
+@when("the document drawer is opened")
+def document_drawer_opened(layout: dict[str, Any]) -> dict[str, Any]:
+    return layout
+
+@then("the drawer is 68vw wide with a 1180px maximum")
+def drawer_width(layout: dict[str, Any]) -> None:
+    assert layout["drawerWidth"] <= 1180
+    assert layout["drawerWidth"] == pytest.approx(layout["innerWidth"] * 0.68, abs=EDGE_TOLERANCE_PIXELS)
+
+@then("neither the page nor the drawer scrolls horizontally")
+def drawer_no_horizontal_scroll(layout: dict[str, Any]) -> None:
+    assert layout["pageScrollWidth"] <= layout["innerWidth"]
+    assert layout["drawerScrollWidth"] <= layout["drawerClientWidth"]
 
 @then("the card actions form a horizontal row below the title and metadata")
 def actions_below_title(layout: dict[str, Any]) -> None:
