@@ -39,6 +39,16 @@ Feature: Card detail layout
       | 1280  |
       | 900   |
 
+  Scenario Outline: Deep Review appears only for needs-review cards
+    Given a selected card with status <status>
+    When the dashboard is shown in a 1280 by 800 window
+    Then Deep Review button visibility is <visibility>
+
+    Examples:
+      | status        | visibility |
+      | needs_review  | present    |
+      | done          | absent     |
+
   Scenario Outline: The slide-over drawer fits at common and wide viewport widths
     Given a selected card with a markdown report
     When the dashboard is shown in a <width> by 800 window

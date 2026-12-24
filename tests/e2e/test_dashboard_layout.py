@@ -90,6 +90,8 @@ setTimeout(() => {
     archiveFilters: window.__archiveRequests.some(url => url.includes('kind=')) && window.__archiveRequests.some(url => url.includes('project=')) && window.__archiveRequests.some(url => url.includes('q=')),
     activeScrollWidth: activeView?.scrollWidth || 0,
     activeClientWidth: activeView?.clientWidth || 0,
+    deepReviewButtons: [...document.querySelectorAll('.detail-actions .btn')]
+      .filter(b => b.textContent.trim() === 'Deep Review').length,
   });
 }, 500);
 </script>
@@ -118,6 +120,17 @@ def multi_view_state() -> dict[str, Any]:
 @given("an archive containing cards for multiple kinds and projects", target_fixture="state")
 def archive_state() -> dict[str, Any]:
     return multi_view_state()
+
+@given(parsers.parse("a selected card with status {status}"), target_fixture="state")
+def selected_status_state(status: str) -> dict[str, Any]:
+    card = {
+        "id": "HUG-1", "title": "Status fixture", "priority": "P1", "status": status,
+        "kind": "REVIEW", "preset": "standard", "isolation": "ovnfs_mergeable",
+        "updated_at": 1.0, "description": "Status fixture", "timeline": [],
+        "result": {"failed": False, "exit_code": 0, "commit_sha": "abc1234", "summary": "ok"},
+    }
+    return {"cards": [card], "presets": [], "prompts": [], "isolations": [], "dnd_mode": False, "open_drawer": True}
+
 
 @given("a selected card with a markdown report", target_fixture="state")
 def markdown_drawer_state() -> dict[str, Any]:
@@ -245,6 +258,12 @@ def nothing_clipped(layout: dict[str, Any]) -> None:
 @when("the document drawer is opened")
 def document_drawer_opened(layout: dict[str, Any]) -> dict[str, Any]:
     return layout
+
+@then(parsers.parse("Deep Review button visibility is {visibility}"))
+def deep_review_visibility(layout: dict[str, Any], visibility: str) -> None:
+    count = layout["deepReviewButtons"]
+    assert count == (1 if visibility == "present" else 0)
+
 
 @then("the drawer is 68vw wide with a 1180px maximum")
 def drawer_width(layout: dict[str, Any]) -> None:
