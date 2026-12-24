@@ -99,3 +99,8 @@ Feature: Result / Review card
     Given a card ready for review with summary "Ready for deep review"
     When the dashboard posts a deep review action
     Then the state contains a DEEP child with the deep review preset and prompt
+
+  Scenario: Review playbooks have distinct responsibilities
+    When the review prompt files are loaded
+    Then review.md is the code-review playbook
+    And review-guide.md is the pr-review-guide playbook

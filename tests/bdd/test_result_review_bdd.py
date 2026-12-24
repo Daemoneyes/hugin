@@ -49,6 +49,7 @@ class ReviewCtx:
     report: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     responses: list[tuple[str, int, dict[str, str], bytes]] = field(default_factory=list)
+    review_prompts: dict[str, str] = field(default_factory=dict)
 
     def raw_get(self, path: str) -> tuple[str, int, dict[str, str], bytes]:
         """GET without any client-side path normalization."""
@@ -488,3 +489,28 @@ def request_outside_allowlist(review: ReviewCtx) -> None:
 @then("every such request is not found")
 def all_not_found(review: ReviewCtx) -> None:
     assert [(path, status) for path, status, _, _ in review.responses if status != 404] == []
+
+
+@when("the review prompt files are loaded")
+def load_review_prompts(review: ReviewCtx) -> None:
+    root = Path(__file__).resolve().parents[2]
+    review.review_prompts = {
+        "code-review": (root / "config/defaults/prompts/review.md").read_text(encoding="utf-8"),
+        "pr-review-guide": (root / "config/defaults/prompts/review-guide.md").read_text(encoding="utf-8"),
+    }
+
+
+@then("review.md is the code-review playbook")
+def code_review_prompt(review: ReviewCtx) -> None:
+    prompt = review.review_prompts["code-review"]
+    assert "Three-Pass Review" in prompt
+    assert "Actionable Finding Admission" in prompt
+    assert "## Actionable findings" in prompt
+
+
+@then("review-guide.md is the pr-review-guide playbook")
+def pr_review_guide_prompt(review: ReviewCtx) -> None:
+    prompt = review.review_prompts["pr-review-guide"]
+    assert "Visual-First PR Review Guide" in prompt
+    assert "## Visual Review Map" in prompt
+    assert "Mermaid first" in prompt
