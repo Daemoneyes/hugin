@@ -148,12 +148,14 @@ class OvnfsManager:
             return MergeResult(ok=False, detail=(proc.stderr or proc.stdout).strip())
         conflicts = [
             MergeConflict(path=str(c["path"]), reason=str(c.get("reason", "")), markers=bool(c.get("markers")))
+            if isinstance(c, dict)
+            else MergeConflict(path=str(c), reason="")
             for c in data.get("conflicts") or []
         ]
         changed = [*(data.get("applied") or []), *(data.get("merged") or [])]
         return MergeResult(
             ok=proc.returncode == 0 and not conflicts,
-            applied=[str(item["path"]) for item in changed],
+            applied=[str(item["path"]) if isinstance(item, dict) else str(item) for item in changed],
             conflicts=conflicts,
             detail=proc.stderr.strip(),
         )
