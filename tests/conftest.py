@@ -1,4 +1,4 @@
-"""Shared test doubles: a process-backed headless worker and a recording `tern` CLI."""
+"""Shared test doubles: a stateful fake `tern` CLI and harness workers that never touch host state."""
 
 from __future__ import annotations
 
@@ -7,13 +7,15 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from hugin.adapters import MockAdapter, WorkerRunResult
+from hugin.adapters import InteractiveHarnessAdapter, MockAdapter, WorkerRunResult
 from hugin.models import Card
 
 WAIT_SECONDS = 10.0
@@ -70,14 +72,204 @@ class HeldWorkerAdapter(MockAdapter):
         )
 
 
-@dataclass(slots=True)
+_FAKE_TERN = '''#!{python}
+import json, sys
+from pathlib import Path
+
+root = Path({root!r})
+state_path = root / "state.json"
+args = sys.argv[1:]
+with (root / "calls.jsonl").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+state = json.loads(state_path.read_text())
+if state["down"]:
+    sys.exit("tern ls: no Tern is running")
+
+
+def save():
+    tmp = state_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(state_path)
+
+
+# Like the real CLI, listings and commands see one window (default: the first, keyed "").
+window = ""
+if "--window" in args and "--" not in args:
+    at = args.index("--window")
+    window = args[at + 1]
+    del args[at : at + 2]
+shown = {{n: b for n, b in state["sessions"].items() if b["window"] == window}}
+
+
+def owner(block_id):
+    return next((n for n, b in shown.items() if str(b["id"]) == block_id), None)
+
+
+if args[0] == "inspect":
+    sessions = [{{"name": n, "tabs": [{{"blocks": [b]}}], "parked": []}} for n, b in shown.items()]
+    panes = [{{"pane": b["id"], "exited": b["exited"]}} for b in state["sessions"].values()]
+    clients = [{{"window": w}} for w in sorted({{b["window"] for b in state["sessions"].values()}} | {{""}})]
+    print(json.dumps({{"sessions": sessions, "panes": panes, "clients": clients}}))
+elif args[:2] == ["new", "session"]:
+    name = args[2]
+    if name in shown:
+        sys.exit("tern new: a session is already called " + name)
+    split = args.index("--")
+    state["next_id"] += 1
+    state["sessions"][name] = {{
+        "id": state["next_id"],
+        "window": window,
+        "exited": None,
+        "argv": args[split + 1:],
+        "options": args[3:split],
+    }}
+    save()
+    print(json.dumps({{"block": state["next_id"]}}))
+elif args[0] == "focus":
+    if owner(args[1]) is None:
+        sys.exit("tern focus: no block is called " + args[1])
+elif args[0] == "close":
+    if owner(args[1]) is None:
+        sys.exit("tern close: no block is called " + args[1])
+    del state["sessions"][owner(args[1])]
+    save()
+elif args[:2] == ["kill", "session"]:
+    if args[2] not in shown:
+        sys.exit("tern kill: no session is called " + args[2])
+    del state["sessions"][args[2]]
+    save()
+else:
+    sys.exit("fake tern: unsupported " + " ".join(args))
+'''
+
+
 class FakeTern:
-    log: Path
+    """Controls the fake CLI's state the way a human and the daemon would."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.bin_dir = root / "bin"
+        self.bin_dir.mkdir(parents=True)
+        self._state_path = root / "state.json"
+        self._write({"down": False, "next_id": 100, "sessions": {}})
+        (root / "calls.jsonl").write_text("", encoding="utf-8")
+        script = self.bin_dir / "tern"
+        script.write_text(_FAKE_TERN.format(python=sys.executable, root=str(root)), encoding="utf-8")
+        script.chmod(0o755)
+
+    def _read(self) -> dict[str, Any]:
+        state: dict[str, Any] = json.loads(self._state_path.read_text(encoding="utf-8"))
+        return state
+
+    def _write(self, state: dict[str, Any]) -> None:
+        tmp = self._state_path.with_suffix(".tmp-test")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        tmp.replace(self._state_path)
+
+    def set_down(self) -> None:
+        state = self._read()
+        state["down"] = True
+        self._write(state)
+
+    def session(self, name: str) -> dict[str, Any] | None:
+        found: dict[str, Any] | None = self._read()["sessions"].get(name)
+        return found
+
+    def close_session(self, name: str) -> None:
+        state = self._read()
+        del state["sessions"][name]
+        self._write(state)
+
+    def move_to_window(self, name: str, window: str) -> None:
+        state = self._read()
+        state["sessions"][name]["window"] = window
+        self._write(state)
+
+    def exit_process(self, name: str, status: int) -> None:
+        state = self._read()
+        state["sessions"][name]["exited"] = status
+        self._write(state)
+
+    def finish_turn(self, name: str, *, text: str = "", stop_reason: str = "stop", error: str = "") -> None:
+        """Do what the harness's turn-report hook does when a turn ends."""
+        found = self.session(name)
+        assert found is not None, f"no session {name}"
+        flag = "--hugin-turn-report="
+        report = Path(next(a for a in found["argv"] if a.startswith(flag)).removeprefix(flag))
+        tmp = report.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"stop_reason": stop_reason, "text": text, "error": error}), encoding="utf-8")
+        tmp.replace(report)
 
     def calls(self) -> list[list[str]]:
-        if not self.log.exists():
-            return []
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        lines = (self.root / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines]
+
+
+class FakeInteractiveAdapter(InteractiveHarnessAdapter):
+    """Harness double with both a headless turn and an interactive session form."""
+
+    name = "fake"
+
+    def __init__(self, *, headless_argv: list[str] | None = None) -> None:
+        self._headless_argv = headless_argv
+        self.spawned: list[subprocess.Popen[str]] = []
+
+    @property
+    def live(self) -> bool:
+        return True
+
+    def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
+        return ["fake-agent", "-p", prompt]
+
+    def build_takeover_command(self, card: Card) -> list[str]:
+        return ["fake-agent", f"--resume={card.session_id}"]
+
+    def session_command(self, card: Card, *, prompt: str, resume: bool, report_path: Path) -> list[str]:
+        mode = "--resume" if resume else "--session-id"
+        return ["fake-agent", f"{mode}={card.session_id}", f"--hugin-turn-report={report_path}", prompt]
+
+    def turn_result(self, *, cwd: str, exit_code: int, stdout: str, stderr: str) -> WorkerRunResult:
+        return WorkerRunResult(
+            exit_code=exit_code,
+            commit_sha="fake001",
+            test_cmd="fake-session",
+            summary=stdout or stderr,
+            stderr_tail=stderr,
+            full_stdout=stdout,
+            full_stderr=stderr,
+        )
+
+    def run_card(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool = False,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        if self._headless_argv is None:
+            return self.turn_result(cwd=cwd, exit_code=0, stdout="headless report", stderr="")
+        proc = subprocess.Popen(self._headless_argv, text=True, start_new_session=True)
+        self.spawned.append(proc)
+        if on_spawn is not None:
+            on_spawn(proc)
+        proc.wait()
+        return self.turn_result(cwd=cwd, exit_code=proc.returncode, stdout="", stderr="")
+
+
+def wait_until(predicate: Callable[[], bool], *, timeout: float = WAIT_SECONDS) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        threading.Event().wait(0.01)
+
+
+@dataclass
+class SessionDoubles:
+    tern: FakeTern
+    adapter_type: type[FakeInteractiveAdapter]
+    wait_until: Callable[..., None]
 
 
 @pytest.fixture
@@ -93,20 +285,12 @@ def held_worker() -> Iterator[HeldWorkerAdapter]:
 
 @pytest.fixture
 def fake_tern(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeTern:
-    """Put a recording `tern` first on PATH so no test ever opens a real Tern session."""
-    bin_dir = tmp_path / "fake-bin"
-    bin_dir.mkdir()
-    log = tmp_path / "tern-calls.jsonl"
-    script = bin_dir / "tern"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import json, sys\n"
-        f"with open({str(log)!r}, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "if sys.argv[1] == 'ls':\n"
-        "    print('[]')\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    return FakeTern(log)
+    """Put the fake `tern` first on PATH so no test reaches a real Tern daemon."""
+    tern = FakeTern(tmp_path / "fake-tern")
+    monkeypatch.setenv("PATH", f"{tern.bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return tern
+
+
+@pytest.fixture
+def doubles(fake_tern: FakeTern) -> SessionDoubles:
+    return SessionDoubles(tern=fake_tern, adapter_type=FakeInteractiveAdapter, wait_until=wait_until)

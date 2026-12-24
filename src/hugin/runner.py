@@ -1,104 +1,25 @@
-"""Background WorkerRunner with pluggable workspaces, full log persistence, Block/Resume, and Tern Takeover."""
+"""Background WorkerRunner with pluggable workspaces, full log persistence, Block/Resume, and Takeover."""
 
 from __future__ import annotations
 
-import json
-import os
-import shlex
-import shutil
-import signal
-import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 
 from hugin.adapters import HarnessAdapter, build_attempt_handoff
 from hugin.config import RuntimeSettings, load_prompt_text, load_settings
 from hugin.models import AttemptHandoff, Card, CardStatus, TrustLevel
+from hugin.sessions import SessionBackend, default_backends, shell_command
 from hugin.store import BoardStore
 from hugin.workspaces import OvnfsManager, WorkspaceManager
 
 DEFAULT_LOGS_DIR = Path.home() / ".local" / "share" / "hugin" / "logs"
-TERN_CLI_TIMEOUT_SECONDS = 10.0
-TAKEOVER_BLOCK_REASON = "Taken over in an interactive session; unblock to hand it back to the headless worker."
-
-
-def _tern_session_name(card_id: str) -> str:
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in card_id.lower())
-    return f"hugin-{safe}"
-
-
-def _open_in_tern(*, card_id: str, argv: list[str], cwd: Path) -> dict[str, str]:
-    """Open or focus a Tern session running the interactive resume `argv` in the card's workspace."""
-    resume_cmd = f"cd {shlex.quote(str(cwd))} && {shlex.join(argv)}"
-    if shutil.which("tern") is None:
-        return {"mode": "command_only", "command": resume_cmd, "detail": "tern CLI not found on PATH"}
-
-    sname = _tern_session_name(card_id)
-    ls_proc = subprocess.run(
-        ["tern", "ls", "--json"],
-        text=True,
-        capture_output=True,
-        timeout=TERN_CLI_TIMEOUT_SECONDS,
-        check=False,
-    )
-    exists = False
-    if ls_proc.returncode == 0 and ls_proc.stdout.strip():
-        try:
-            data = json.loads(ls_proc.stdout)
-            if isinstance(data, list):
-                exists = any(str(item.get("name", "")) == sname for item in data if isinstance(item, dict))
-            elif isinstance(data, dict):
-                sessions = data.get("sessions", [])
-                exists = any(str(item.get("name", "")) == sname for item in sessions if isinstance(item, dict))
-        except json.JSONDecodeError:
-            exists = False
-
-    if exists:
-        subprocess.run(
-            ["tern", "focus", sname],
-            text=True,
-            capture_output=True,
-            timeout=TERN_CLI_TIMEOUT_SECONDS,
-            check=False,
-        )
-        return {"mode": "tern_focused", "session": sname, "command": resume_cmd}
-
-    create = subprocess.run(
-        [
-            "tern",
-            "new",
-            "session",
-            sname,
-            "--cwd",
-            str(cwd),
-            "--keep-open",
-            "--",
-            *argv,
-        ],
-        text=True,
-        capture_output=True,
-        timeout=TERN_CLI_TIMEOUT_SECONDS,
-        check=False,
-    )
-    if create.returncode == 0:
-        subprocess.run(
-            ["tern", "focus", sname],
-            text=True,
-            capture_output=True,
-            timeout=TERN_CLI_TIMEOUT_SECONDS,
-            check=False,
-        )
-        return {"mode": "tern_opened", "session": sname, "command": resume_cmd}
-    return {
-        "mode": "command_only",
-        "command": resume_cmd,
-        "detail": (create.stderr or create.stdout).strip(),
-    }
+TAKEOVER_BLOCK_REASON = "Taken over in an interactive session; unblock to hand it back to a worker."
 
 
 class WorkerRunner:
-    """Runs headless workers asynchronously, persists full outputs, and manages Block/Resume/Takeover."""
+    """Runs workers asynchronously, persists full outputs, and manages Block/Resume/Takeover."""
 
     def __init__(
         self,
@@ -112,6 +33,7 @@ class WorkerRunner:
         logs_dir: Path | None = None,
         settings: RuntimeSettings | None = None,
         on_update: Callable[[str | None], None] | None = None,
+        backends: Sequence[SessionBackend] | None = None,
     ) -> None:
         self.store = store
         self.adapter = adapter
@@ -122,11 +44,10 @@ class WorkerRunner:
         self.workspaces = workspaces or WorkspaceManager(config_dir=config_dir, ovnfs=self.ovnfs)
         self.logs_dir = logs_dir or DEFAULT_LOGS_DIR
         self.on_update = on_update
+        self.backends = list(backends) if backends is not None else default_backends(adapter, self.settings)
         self._lock = threading.Lock()
-        self._active_threads: dict[str, threading.Thread] = {}
-        self._active_procs: dict[str, subprocess.Popen[str]] = {}
-        # One flag per live worker thread; setting it voids the run before, during and after its process.
-        self._cancel_flags: dict[str, threading.Event] = {}
+        # One thread and cancel flag per run; setting the flag voids the run at any stage.
+        self._active_runs: dict[str, tuple[threading.Thread, threading.Event]] = {}
 
     def _notify(self, toast: str | None) -> None:
         if self.on_update is not None:
@@ -187,42 +108,28 @@ class WorkerRunner:
         return "\n\n".join(parts)
 
     def stop_worker(self, card_id: str) -> bool:
-        """Cancel the card's in-flight run and stop its headless process group, if one is running."""
+        """Cancel the card's in-flight run and end its worker session."""
         with self._lock:
-            proc = self._cancel_run_locked(card_id)
-        return self._terminate(proc)
+            self._cancel_run_locked(card_id)
+        return self._end_sessions(card_id)
 
-    def _cancel_run_locked(self, card_id: str) -> subprocess.Popen[str] | None:
-        """Void the card's in-flight run (caller holds `_lock`) and return its process, if spawned."""
-        cancelled = self._cancel_flags.get(card_id)
-        if cancelled is not None:
-            cancelled.set()
-        return self._active_procs.get(card_id)
+    def _cancel_run_locked(self, card_id: str) -> None:
+        """Void the card's in-flight run (caller holds `_lock`)."""
+        run = self._active_runs.get(card_id)
+        if run is not None:
+            run[1].set()
+
+    def _end_sessions(self, card_id: str) -> bool:
+        stopped = [backend.stop(card_id) for backend in self.backends]
+        return any(stopped)
 
     def _stop_after(self, card_id: str, transition: Callable[[], Card]) -> Card:
         """Apply a human status change before signalling the worker, so no scheduler tick can restart it."""
         with self._lock:
             card = transition()
-            proc = self._cancel_run_locked(card_id)
-        self._terminate(proc)
+            self._cancel_run_locked(card_id)
+        self._end_sessions(card_id)
         return card
-
-    def _terminate(self, proc: subprocess.Popen[str] | None) -> bool:
-        """Gracefully stop a worker process group (SIGTERM -> SIGKILL)."""
-        if proc is None or proc.poll() is not None:
-            return False
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except ProcessLookupError:
-            return False
-        try:
-            proc.wait(timeout=self.settings.graceful_stop_seconds)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        return True
 
     def dispatch(
         self,
@@ -235,35 +142,35 @@ class WorkerRunner:
     ) -> bool:
         """Start a worker thread for a Running card; returns False when nothing was started."""
         with self._lock:
-            existing = self._active_threads.get(card_id)
-            if existing is not None and existing.is_alive():
+            existing = self._active_runs.get(card_id)
+            # A cancelled run that is still winding down never blocks its replacement.
+            if existing is not None and existing[0].is_alive() and not existing[1].is_set():
                 return False
             # Read under the lock: a hold applied after the caller last looked must win.
             card = self.store.get_card(card_id)
             if card is None or card.status != CardStatus.RUNNING:
                 return False
-            cancelled = threading.Event()
+            cancel = threading.Event()
             t = threading.Thread(
                 target=self._run_worker,
-                args=(card_id, cancelled, reset_ovnfs, handoff, resume, resume_note),
+                args=(card_id, cancel, reset_ovnfs, handoff, resume, resume_note),
                 daemon=True,
                 name=f"hugin-worker-{card_id}",
             )
-            self._active_threads[card_id] = t
-            self._cancel_flags[card_id] = cancelled
+            self._active_runs[card_id] = (t, cancel)
             t.start()
             return True
 
     def wait_for(self, card_id: str, timeout: float = 30.0) -> None:
         with self._lock:
-            t = self._active_threads.get(card_id)
-        if t is not None:
-            t.join(timeout=timeout)
+            run = self._active_runs.get(card_id)
+        if run is not None:
+            run[0].join(timeout=timeout)
 
     def _run_worker(
         self,
         card_id: str,
-        cancelled: threading.Event,
+        cancel: threading.Event,
         reset_ovnfs: bool,
         handoff: AttemptHandoff | None,
         resume: bool,
@@ -272,7 +179,7 @@ class WorkerRunner:
         attempt_id: str | None = None
         try:
             card = self.store.get_card(card_id)
-            if card is None or cancelled.is_set():
+            if card is None or cancel.is_set():
                 return
             base_dir = self._card_base_dir(card)
             if self.adapter.name == "mock":
@@ -290,6 +197,7 @@ class WorkerRunner:
                 provider = resolved.provider
                 fallback_note = resolved.fallback_note
 
+            backend = next(b for b in self.backends if b.can_start())
             self.store.set_active_workspace(card_id, checkout_path=str(cwd), provider=provider)
             prompt = self._build_prompt(
                 card,
@@ -298,12 +206,12 @@ class WorkerRunner:
                 cwd=cwd,
                 resume_note=resume_note if resume else "",
             )
-            start_msg = f"Started {'resumed ' if resume else ''}headless turn (preset={card.preset}, provider={provider}, cwd={cwd})."
+            start_msg = f"Started {'resumed ' if resume else ''}{backend.name} turn (preset={card.preset}, provider={provider}, cwd={cwd})."
             if fallback_note:
                 start_msg += f" [Fallback: {fallback_note}]"
             with self._lock:
                 # Atomic with every hold: once cancelled, no new turn may be recorded as started.
-                if cancelled.is_set():
+                if cancel.is_set():
                     return
                 attempt_id = self.store.start_worker_run(
                     card_id=card_id,
@@ -321,21 +229,20 @@ class WorkerRunner:
                 )
             self._notify(f"{card_id} worker started ({card.preset} · {provider})")
 
-            def _on_spawn(proc: subprocess.Popen[str]) -> None:
-                with self._lock:
-                    self._active_procs[card_id] = proc
-                    held = cancelled.is_set()
-                if attempt_id is not None:
-                    self.store.update_worker_run_pid(attempt_id, proc.pid)
-                if held:  # the hold landed between the turn start and the spawn
-                    self._terminate(proc)
-
-            res = self.adapter.run_card(card, cwd=str(cwd), prompt=prompt, resume=resume, on_spawn=_on_spawn)
+            res = backend.start(
+                card,
+                cwd=str(cwd),
+                prompt=prompt,
+                resume=resume,
+                report_path=self.logs_dir / card_id / f"{attempt_id}.turn.json",
+                cancel=cancel,
+                on_pid=partial(self.store.update_worker_run_pid, attempt_id),
+            )
             out_path, err_path = self._persist_logs(card_id, attempt_id, res.full_stdout, res.full_stderr)
 
             # Checked and applied atomically so a late result never overwrites a stop or a human hold.
             with self._lock:
-                if cancelled.is_set():
+                if cancel.is_set():
                     self.store.finish_worker_run(
                         attempt_id,
                         exit_code=res.exit_code,
@@ -344,7 +251,13 @@ class WorkerRunner:
                         stderr_path=err_path,
                     )
                     return
-                if res.exit_code == 0:
+                current = self.store.get_card(card_id) or card
+                if current.status != CardStatus.RUNNING and not current.awaiting_decision:
+                    # Settled during the turn (e.g. MCP evidence): that verdict stands.
+                    self.store.set_output_path(card_id, out_path)
+                    outcome = current.status.value
+                    toast = f"{card_id} report saved ({outcome})"
+                elif res.exit_code == 0:
                     ephemeral = card.isolation == "ovnfs_ephemeral"
                     reviewed = self.store.mark_needs_review(
                         card_id=card_id,
@@ -378,7 +291,7 @@ class WorkerRunner:
             self._notify(toast)
         except Exception as exc:
             with self._lock:
-                held = cancelled.is_set()
+                held = cancel.is_set()
                 if not held:
                     self.store.record_attempt_failure(card_id, exit_code=1, stderr_tail=str(exc), mark_failed=True)
                 if attempt_id is not None:
@@ -387,9 +300,9 @@ class WorkerRunner:
                 self._notify(f"{card_id} worker error: {exc}")
         finally:
             with self._lock:
-                self._active_procs.pop(card_id, None)
-                self._cancel_flags.pop(card_id, None)
-                self._active_threads.pop(card_id, None)
+                run = self._active_runs.get(card_id)
+                if run is not None and run[0] is threading.current_thread():
+                    del self._active_runs[card_id]
 
     def cleanup_ephemeral_if_needed(self, card: Card) -> None:
         """Remove ephemeral virtual workspace ONLY after the human marks the card Done or Rejected."""
@@ -427,21 +340,33 @@ class WorkerRunner:
         return card
 
     def takeover_card(self, card_id: str) -> dict[str, str]:
-        """Hold the card, stop its headless worker, and open its session for the human in Tern."""
+        """Hand the card's harness session to the human.
 
-        def _hold() -> Card:
+        A live session is focused as it is and its turn report still lands. Otherwise the card is
+        held in Blocked, its worker is stopped, and the harness session is reopened.
+        """
+        live = any(backend.has_live_session(card_id) for backend in self.backends)
+        with self._lock:
             card = self.store.get_card(card_id)
             if card is None:
                 raise ValueError(f"card {card_id} not found")
-            # Only Running cards are dispatched. A Blocked card without a reason is still auto-unlocked
-            # by its dependency, so it needs one too. Other states never restart on their own.
-            if card.status == CardStatus.RUNNING or (card.status == CardStatus.BLOCKED and not card.blocked_reason):
-                return self.store.block_card(card_id, reason=TAKEOVER_BLOCK_REASON)
-            return card
-
-        card = self._stop_after(card_id, _hold)
-        cwd = Path(card.active_checkout_path) if card.active_checkout_path else self._card_base_dir(card)
-        res = _open_in_tern(card_id=card.id, argv=self.adapter.build_takeover_command(card), cwd=cwd)
+            run = self._active_runs.get(card_id)
+            watched = run is not None and run[0].is_alive() and not run[1].is_set()
+            # A Running card also needs its watcher, or the scheduler would start a second worker.
+            joined = live and (card.status != CardStatus.RUNNING or watched)
+            # A Blocked card without a reason is still auto-unlocked by its dependency.
+            unreasoned = card.status == CardStatus.BLOCKED and not card.blocked_reason
+            if unreasoned or (card.status == CardStatus.RUNNING and not joined):
+                card = self.store.block_card(card_id, reason=TAKEOVER_BLOCK_REASON)
+            if not joined:
+                self._cancel_run_locked(card_id)
+        if not joined:
+            self._end_sessions(card_id)
+        cwd = card.active_checkout_path or str(self._card_base_dir(card))
+        res = next(
+            (shown for backend in self.backends if (shown := backend.focus(card, cwd=cwd)) is not None),
+            {"mode": "command_only", "command": shell_command(self.adapter.build_takeover_command(card), cwd=cwd)},
+        )
         self.store.append_timeline(
             card_id,
             kind="human",

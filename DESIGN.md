@@ -108,9 +108,10 @@ No heavy point-to-point A2A protocol and no reliance on AI "remembering" to poll
   - **Idle (0 pending)**: Tab title `Hugin` + calm neutral favicon dot.
   - **Pending P1 Approvals / AI Feedback Requests (Pull-Only, 0 popups)**: Tab title `(N) Hugin` + amber dot — silently batches until your next 2–3h sweep.
   - **P0 Break-Glass Only**: Tab title `🔴 ! Hugin (N)` + red `!` SVG favicon + Browser `Notification` API (plus optional 1-line terminal `OSC 777` fallback over SSH). No Tern Luau plugin required.
+- **Pluggable Session Backends**: A worker turn runs behind `SessionBackend` (`start` / `focus` / `stop`): an interactive Tern sidebar session when Tern is reachable, otherwise a headless subprocess. The harness reports each finished turn to a file, so card state comes only from SQLite, MCP evidence, and persisted logs, never from terminal UI.
 - **Human Overrides & Respawn Handoff**:
   - Evidence-Gated `Done` restricts **only** AI (`trust=medium`). Humans (`origin=user_direct, trust=high`) can ALWAYS click **`Force Done`** to close any card unconditionally.
-  - **`Take Over`** first moves a running card to `Blocked`, stops its headless worker, and resumes the same session interactively with the card's preset models. No scheduler tick or dependency unlock restarts it; the human hands it back with `Unblock` or `Respawn`.
+  - **`Take Over`** focuses a live Tern session without stopping it. Otherwise it first moves a running card to `Blocked`, stops the worker, and resumes the same session interactively with the card's preset models; no scheduler tick or dependency unlock restarts it, and the human hands it back with `Unblock` or `Respawn`.
   - **`Respawn`** restarts a stuck/crashed/drifted worker with an automatic ≤500-token **Attempt Handoff Brief** (objective exit code + last 30 lines of test stderr + `git diff --stat` + human `trust=high` notes). It **preserves the current `ovnfs` checkout by default** unless the human explicitly checks "force reset" (which archives the failed diff summary before resetting), and supports **upgrading `preset`** on respawn.
   - Global Do-Not-Disturb (`仅 P0 破窗`) lives in the topbar rather than per-card `Focus` buttons.
 

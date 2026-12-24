@@ -15,6 +15,7 @@ import pytest
 
 from hugin.adapters import MockAdapter, OmpAdapter
 from hugin.config import (
+    RuntimeSettings,
     WorkspaceProviderSpec,
     WorkspacesConfig,
     init_user_config,
@@ -287,6 +288,7 @@ def test_live_omp_ephemeral_stays_until_human_done_then_cleans_up(tmp_path: Path
     runner = WorkerRunner(
         store=store,
         adapter=adapter,
+        settings=RuntimeSettings(session_backend="subprocess"),
         workspace_dir=repo,
         ovnfs=mgr,
         logs_dir=tmp_path / "logs",

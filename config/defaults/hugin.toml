@@ -13,6 +13,14 @@ maintenance_interval_seconds = 300.0
 # Graceful SIGTERM wait window before SIGKILL when stopping a headless worker
 graceful_stop_seconds = 5.0
 
+# Where workers run: "auto" uses an interactive Tern sidebar session when Tern is reachable and
+# falls back to a headless subprocess; "subprocess" always runs headless and never calls Tern.
+session_backend = "auto"
+# How often a Tern-hosted worker is checked for a finished turn or a closed session
+session_poll_seconds = 1.0
+# How long Tern may stay unreachable before a Tern-hosted worker counts as lost
+tern_unreachable_grace_seconds = 30.0
+
 # Preview sizing (full stdout/stderr is ALWAYS persisted to disk without truncation)
 summary_preview_chars = 240
 stderr_tail_lines = 40

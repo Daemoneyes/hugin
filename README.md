@@ -29,6 +29,16 @@ uv run hugin service install|status|restart|stop|uninstall
 To register Hugin with OMP, run `uv run hugin install-omp`. This exposes the Hugin MCP tools,
 `/hugin` extension, and the thin `hugin-orchestrator` OMP skill.
 
+## Worker sessions
+
+When Tern is reachable, each live worker runs as an interactive session named `hugin-<card>` in Tern's sidebar. You can switch to it at any time, and it stays open after the turn ends so you can review it. **Take Over** focuses a live session without stopping it; if the session has ended, Hugin moves a running card to `Blocked` and reopens the card's harness session.
+
+Without Tern, the same card runs as a headless subprocess. Take Over then moves it to `Blocked`, stops the worker, and returns a command that resumes its session. `Unblock` or `Respawn` hands a held card back to a worker.
+
+Completion never depends on the terminal: it comes from MCP evidence, or from the report the harness writes when a turn ends. A session that closes or exits before finishing a turn marks the card `failed`.
+
+Set `session_backend = "subprocess"` in `hugin.toml` to always run headlessly. `session_poll_seconds` and `tern_unreachable_grace_seconds` control how Tern sessions are watched.
+
 ## MCP tools
 
 - `board_list` — list active cards

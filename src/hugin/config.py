@@ -9,6 +9,8 @@ from pathlib import Path
 
 from hugin.router import RoutesConfig, load_routes_toml
 
+SESSION_BACKEND_CHOICES = ("auto", "subprocess")
+
 
 @dataclass(slots=True)
 class RuntimeSettings:
@@ -22,6 +24,15 @@ class RuntimeSettings:
     summary_preview_chars: int = 240
     stderr_tail_lines: int = 40
     human_notes_context_limit: int = 5
+    session_backend: str = "auto"
+    session_poll_seconds: float = 1.0
+    tern_unreachable_grace_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        if self.session_backend not in SESSION_BACKEND_CHOICES:
+            raise ValueError(
+                f"session_backend must be one of {SESSION_BACKEND_CHOICES}, got {self.session_backend!r}"
+            )
 
 
 @dataclass(slots=True)
@@ -109,6 +120,11 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
         summary_preview_chars=int(raw.get("summary_preview_chars", defaults.summary_preview_chars)),
         stderr_tail_lines=int(raw.get("stderr_tail_lines", defaults.stderr_tail_lines)),
         human_notes_context_limit=int(raw.get("human_notes_context_limit", defaults.human_notes_context_limit)),
+        session_backend=str(raw.get("session_backend", defaults.session_backend)),
+        session_poll_seconds=float(raw.get("session_poll_seconds", defaults.session_poll_seconds)),
+        tern_unreachable_grace_seconds=float(
+            raw.get("tern_unreachable_grace_seconds", defaults.tern_unreachable_grace_seconds)
+        ),
     )
 
 

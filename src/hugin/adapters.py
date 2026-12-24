@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -14,6 +15,7 @@ from hugin.models import CARD_ID_ENV, AttemptHandoff, Card, TrustLevel
 from hugin.store import BoardStore
 
 GIT_PROBE_TIMEOUT_SECONDS = 5.0
+OMP_TURN_REPORT_EXTENSION = Path(__file__).resolve().parents[2] / "integrations" / "omp" / "hugin-turn-report.ts"
 
 
 @dataclass(slots=True)
@@ -52,6 +54,23 @@ class HarnessAdapter(ABC):
         on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
     ) -> WorkerRunResult:
         """Execute one headless turn for a card and return full output + objective exit evidence."""
+
+
+class InteractiveHarnessAdapter(HarnessAdapter):
+    """A harness with a terminal UI that a session backend can host and a human can join."""
+
+    @property
+    @abstractmethod
+    def live(self) -> bool:
+        """Whether workers really execute (False for dry runs)."""
+
+    @abstractmethod
+    def session_command(self, card: Card, *, prompt: str, resume: bool, report_path: Path) -> list[str]:
+        """Argv for an interactive worker that writes a turn report to `report_path` after each turn."""
+
+    @abstractmethod
+    def turn_result(self, *, cwd: str, exit_code: int, stdout: str, stderr: str) -> WorkerRunResult:
+        """Turn the reported output of an interactive turn into objective exit evidence."""
 
 
 class MockAdapter(HarnessAdapter):
@@ -114,7 +133,7 @@ def _git_diff_stat(cwd: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-class OmpAdapter(HarnessAdapter):
+class OmpAdapter(InteractiveHarnessAdapter):
     name = "omp"
 
     def __init__(
@@ -134,6 +153,10 @@ class OmpAdapter(HarnessAdapter):
         self._timeout_seconds = timeout_seconds
         self._settings = settings or load_settings(config_dir)
 
+    @property
+    def live(self) -> bool:
+        return self._live and self._dry_run_result is None
+
     def _resolve_preset(self, preset_name: str) -> PresetSpec | None:
         presets = load_presets(self._config_dir)
         return presets.get(preset_name)
@@ -149,12 +172,11 @@ class OmpAdapter(HarnessAdapter):
             f"--plan={spec.plan_model}",
         ]
 
+    def _session_flag(self, card: Card, resume: bool) -> str:
+        return f"--resume={card.session_id}" if resume else f"--session-id={card.session_id}"
+
     def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
-        cmd = ["omp", "-p", "--wait-async"]
-        if resume:
-            cmd.append(f"--resume={card.session_id}")
-        else:
-            cmd.append(f"--session-id={card.session_id}")
+        cmd = ["omp", "-p", "--wait-async", self._session_flag(card, resume)]
         cmd.extend(self._model_flags(card.preset))
         cmd.extend(self._extra_args)
         cmd.append(prompt)
@@ -163,6 +185,38 @@ class OmpAdapter(HarnessAdapter):
     def build_takeover_command(self, card: Card) -> list[str]:
         return ["omp", f"--resume={card.session_id}", *self._model_flags(card.preset)]
 
+    def session_command(self, card: Card, *, prompt: str, resume: bool, report_path: Path) -> list[str]:
+        return [
+            # A Tern block inherits the daemon's environment, not this process's.
+            "env",
+            f"{CARD_ID_ENV}={card.id}",
+            # A terminal daemon has its own PATH, so resolve the binary the server would run.
+            shutil.which("omp") or "omp",
+            self._session_flag(card, resume),
+            *self._model_flags(card.preset),
+            f"--extension={OMP_TURN_REPORT_EXTENSION}",
+            f"--hugin-turn-report={report_path}",
+            *self._extra_args,
+            prompt,
+        ]
+
+    def turn_result(
+        self, *, cwd: str, exit_code: int, stdout: str, stderr: str, test_cmd: str = "omp (interactive session)"
+    ) -> WorkerRunResult:
+        non_empty = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        preview_limit = self._settings.summary_preview_chars
+        summary = non_empty[0][:preview_limit] if non_empty else f"omp exited {exit_code}"
+        stderr_lines = stderr.strip().splitlines()
+        return WorkerRunResult(
+            exit_code=exit_code,
+            commit_sha=_git_head_sha(cwd),
+            test_cmd=test_cmd,
+            summary=summary,
+            diff_stat=_git_diff_stat(cwd),
+            stderr_tail="\n".join(stderr_lines[-self._settings.stderr_tail_lines :]),
+            full_stdout=stdout,
+            full_stderr=stderr,
+        )
     def run_card(
         self,
         card: Card,
@@ -201,20 +255,12 @@ class OmpAdapter(HarnessAdapter):
             proc.kill()
             full_stdout, full_stderr = proc.communicate()
 
-        non_empty = [ln.strip() for ln in (full_stdout or "").splitlines() if ln.strip()]
-        preview_limit = self._settings.summary_preview_chars
-        summary = non_empty[0][:preview_limit] if non_empty else f"omp exited {proc.returncode}"
-        stderr_lines = (full_stderr or "").strip().splitlines()
-        stderr_tail = "\n".join(stderr_lines[-self._settings.stderr_tail_lines :])
-        return WorkerRunResult(
+        return self.turn_result(
+            cwd=cwd,
             exit_code=int(proc.returncode or 0),
-            commit_sha=_git_head_sha(cwd),
+            stdout=full_stdout or "",
+            stderr=full_stderr or "",
             test_cmd="omp -p --wait-async",
-            summary=summary,
-            diff_stat=_git_diff_stat(cwd),
-            stderr_tail=stderr_tail,
-            full_stdout=full_stdout or "",
-            full_stderr=full_stderr or "",
         )
 
 

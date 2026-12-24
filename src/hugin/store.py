@@ -400,7 +400,7 @@ class BoardStore:
         now = self.clock.now()
         # A blocked_reason marks a human hold (Block / Takeover), which only the human releases.
         rows = self._conn.execute(
-            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ? AND feedback_question IS NULL AND blocked_reason = ''",
+            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ? AND blocked_reason = '' AND feedback_question IS NULL",
             (completed_card_id, CardStatus.BLOCKED.value),
         ).fetchall()
         unlocked: list[str] = []
@@ -672,6 +672,15 @@ class BoardStore:
             self._conn.execute(
                 "UPDATE cards SET active_checkout_path = ?, active_provider = ?, updated_at = ? WHERE id = ?",
                 (checkout_path, provider, self.clock.now(), card_id),
+            )
+            self._conn.commit()
+
+    def set_output_path(self, card_id: str, output_path: str) -> None:
+        """Attach a persisted report to a card without changing its state."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE cards SET last_output_path = ?, updated_at = ? WHERE id = ?",
+                (output_path, self.clock.now(), card_id),
             )
             self._conn.commit()
 
