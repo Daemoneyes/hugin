@@ -99,6 +99,18 @@ def given_interrupted(ctx: MergeCtx, card_id: str) -> None:
     ctx.store.begin_merge(card_id)
 
 
+@given(parsers.parse('card "{card_id}" is done with stale checkout metadata'))
+def given_done_stale_checkout(ctx: MergeCtx, card_id: str) -> None:
+    ctx.store.create_card(card_id=card_id, title="Already done", status=CardStatus.DONE)
+    ctx.store.set_active_workspace(card_id, checkout_path="/gone/ovnfs/checkout", provider="ovnfs")
+
+
+@when(parsers.parse('the merge is called for "{card_id}"'))
+def when_merge_called_done(ctx: MergeCtx, card_id: str) -> None:
+    ctx.runner.merge_card(card_id)
+
+
+
 @given(parsers.parse('card "{card_id}" is auto-started depending on "{dep}"'))
 @when(parsers.parse('card "{card_id}" is auto-started depending on "{dep}"'))
 def auto_start(ctx: MergeCtx, card_id: str, dep: str) -> None:

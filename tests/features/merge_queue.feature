@@ -92,6 +92,12 @@ Feature: Merge Queue with automatic conflict resolution
     Given a reviewed card "HUG-1" that rewrote "app/a.txt" as "from one"
     And card "HUG-1" has failing verifier evidence
     Then merging "HUG-1" is refused
+  Scenario: A merge request on an already done card keeps it done
+    Given card "HUG-4" is done with stale checkout metadata
+    When the merge is called for "HUG-4"
+    Then card "HUG-4" has status "done"
+    And card "HUG-4" has no checkout left
+
 
   Scenario: A server restart hands an interrupted merge back to the human
     Given a reviewed card "HUG-1" that rewrote "app/a.txt" as "from one"

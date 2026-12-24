@@ -224,7 +224,7 @@ function renderInbox(){
   }).join('')+`</div>`;
 }
 const MERGE_PHASES={merging:['pill-deep','⇪ merging'],resolving_conflict:['pill-p1','⚔ resolving conflict']};
-const canMerge=c=>c.mergeable&&(c.status==='needs_review'||c.status==='done');
+const canMerge=c=>c.mergeable&&c.status==='needs_review';
 const blockedWhy=c=>c.blocked_reason||(c.depends_on?`Waiting for ${c.depends_on} to be Done`:'');
 function statusPill(c){
   const phase=MERGE_PHASES[c.status];
