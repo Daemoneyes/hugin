@@ -426,7 +426,8 @@ function renderDetail(){
   const briefOpen=BRIEF_OPEN.has(c.id);
   const briefClass=c.description_long&&!briefOpen?'brief md brief-clamped':'brief md';
   const brief=c.description?`<div class="${briefClass}">${c.description_html||`<p>${esc(c.description)}</p>`}</div>${c.description_long?`<button class="brief-toggle" aria-expanded="${briefOpen}" onclick="toggleBrief('${esc(c.id)}')">${briefOpen?'Collapse brief ▴':'Show full brief ▾'}</button>`:''}`:'';
-  const actionRow=c.status==='done'?doneButtons(c):`${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button>${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
+  const deepReview=c.status==='needs_review'?`<button class="btn" style="padding:2px 7px;font-size:11px" onclick="event.stopPropagation();doAction('deep_review','${esc(c.id)}')">Deep Review</button>`:'';
+  const actionRow=c.status==='done'?doneButtons(c):`${doneButtons(c)}${deepReview}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button>${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
   const blockedClass=c.status==='blocked'?'blocked-card':'';
   const markup=`<div class="detail-head active-card ${blockedClass}"><div class="detail-meta">${priorityBadge(c.priority)}${kindPill(c)}<span class="q-id">${esc(c.id)}</span>${compactTime(c)}${lifecycle(c)}</div><div class="detail-title">${esc(c.title)}</div><div class="detail-body">${brief}</div><div class="detail-actions">${actionRow}</div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="detail-body"><div class="timeline"><div class="q-group-title"><span>Activity</span></div>${tl}</div>${replyBar}</div>`;
   // Live polling re-renders constantly: leaving unchanged markup alone keeps scroll and text selection.
@@ -784,6 +785,38 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                     if self.server.runner is not None:
                         self.server.runner.stop_worker(cid)
                     self.server.broadcast("state", {"toast": f"{cid} stopped"})
+                elif kind == "deep_review":
+                    parent = store.get_card(cid)
+                    if parent is None:
+                        raise ValueError(f"card {cid} not found")
+                    if parent.status != CardStatus.NEEDS_REVIEW:
+                        raise ValueError(f"card {cid} is not ready for review")
+                    commit = parent.evidence.commit_sha if parent.evidence is not None else ""
+                    checkout = parent.active_checkout_path or parent.workspace_dir
+                    source = " | ".join(part for part in (
+                        f"branch: {parent.title}",
+                        f"commit: {commit}" if commit else "",
+                        f"checkout: {checkout}" if checkout else "",
+                    ) if part)
+                    child = store.create_card(
+                        title=f"Deep review: {parent.title}",
+                        description=f"Read-only review child of {parent.id}. Review the parent branch/PR/commit/checkout. {source}",
+                        workspace_dir=checkout,
+                        project_id=parent.project_id,
+                        project_prefix=parent.project_prefix,
+                        priority=Priority.DEEP,
+                        lane=parent.lane,
+                        status=CardStatus.RUNNING,
+                        parent_id=parent.id,
+                        preset="deep",
+                        inject_prompt="prompts/review.md",
+                        isolation="ovnfs_ephemeral",
+                        origin="user_direct",
+                    )
+                    if self.server.runner is not None:
+                        self.server.runner.dispatch(child.id)
+                    extra_resp["child_card_id"] = child.id
+                    self.server.broadcast("state", {"toast": f"Deep review created: {child.id}"})
                 elif kind == "respawn":
                     new_preset = body.get("preset")
                     reset_ovnfs = bool(body.get("reset_ovnfs", False))
