@@ -15,6 +15,7 @@ from hugin.config import default_config_dir, init_user_config
 from hugin.mcp_server import serve_mcp_stdio
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
+from hugin.service import install_service, service_action
 from hugin.store import BoardStore
 
 
@@ -80,6 +81,13 @@ def main(argv: list[str] | None = None) -> int:
     p_omp = sub.add_parser("install-omp", help="Register hugin MCP and /hugin extension in ~/.omp/agent/")
     p_omp.add_argument("--db", type=Path, default=_default_db())
 
+    p_svc = sub.add_parser("service", help="Manage cross-platform user background service (macOS/Linux/Windows)")
+    p_svc.add_argument("action", choices=["install", "status", "restart", "stop", "uninstall"])
+    p_svc.add_argument("--host", default="127.0.0.1")
+    p_svc.add_argument("--port", type=int, default=18765)
+    p_svc.add_argument("--workspace", type=Path, default=Path.home() / "workspace")
+    p_svc.add_argument("--db", type=Path, default=_default_db())
+
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -140,6 +148,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "install-omp":
         init_user_config()
         res = _install_omp_integration(args.db)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "service":
+        if args.action == "install":
+            init_user_config()
+            res = install_service(
+                host=args.host,
+                port=args.port,
+                workspace=args.workspace,
+                db_path=args.db,
+                live=True,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        res = service_action(args.action)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 

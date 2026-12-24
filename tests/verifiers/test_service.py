@@ -1,0 +1,47 @@
+"""Deterministic cross-platform service artifact generation tests (macOS, Linux, Windows)."""
+
+from __future__ import annotations
+
+import plistlib
+from pathlib import Path
+
+from hugin.service import (
+    MACOS_LABEL,
+    build_serve_argv,
+    render_linux_systemd_unit,
+    render_macos_plist,
+    render_windows_cmd,
+)
+
+
+def test_cross_platform_service_renderers(tmp_path: Path) -> None:
+    argv = build_serve_argv(
+        python_exe="/usr/bin/python3",
+        host="127.0.0.1",
+        port=18765,
+        workspace=tmp_path / "ws",
+        db_path=tmp_path / "hugin.sqlite",
+        live=True,
+    )
+    assert "--live" in argv
+
+    plist_bytes = render_macos_plist(
+        argv=argv,
+        env_path="/opt/homebrew/bin:/usr/bin",
+        home_dir=str(tmp_path),
+        log_dir=tmp_path / "logs",
+    )
+    parsed = plistlib.loads(plist_bytes)
+    assert parsed["Label"] == MACOS_LABEL
+    assert parsed["RunAtLoad"] is True
+    assert parsed["KeepAlive"] is True
+    assert parsed["EnvironmentVariables"]["PATH"] == "/opt/homebrew/bin:/usr/bin"
+
+    unit = render_linux_systemd_unit(argv=argv, env_path="/usr/local/bin:/usr/bin")
+    assert "ExecStart=" in unit
+    assert "Restart=on-failure" in unit
+    assert 'Environment="PATH=/usr/local/bin:/usr/bin"' in unit
+
+    win_cmd = render_windows_cmd(argv=argv)
+    assert win_cmd.startswith("@echo off")
+    assert "--live" in win_cmd
