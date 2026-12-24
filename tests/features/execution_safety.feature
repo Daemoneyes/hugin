@@ -15,6 +15,20 @@ Feature: Execution Safety, Overlap Guard, Respawn Handoff, and Version-Bound App
     Then the respawn handoff brief preserves ovnfs and upgrades preset to "deep"
     And the respawn handoff brief contains "FAIL TestRefreshRace" and "Lock mutex before clock read"
 
+  Scenario: Takeover holds the card so no headless turn restarts behind the human
+    Given an isolated Hugin board with a simulated clock
+    When a running card "HUG-120" has an in-flight headless worker
+    And a human takes over card "HUG-120"
+    And the scheduler picks up unclaimed running cards
+    Then card "HUG-120" has status "blocked"
+    And the headless worker of "HUG-120" is stopped after exactly 1 turn
+
+  Scenario: Takeover resumes the session with the card's preset models
+    Given an isolated Hugin board with a simulated clock
+    When a running card "HUG-121" is created with preset "cheap"
+    And a human takes over card "HUG-121"
+    Then the Tern session of "HUG-121" resumes omp with the "cheap" preset models
+
   Scenario: Version-bound human approval invalidates on commit_sha head drift
     Given an isolated Hugin board with a simulated clock
     When a running card "HUG-109" is approved at commit_sha "abc1234"

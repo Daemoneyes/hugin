@@ -110,6 +110,7 @@ No heavy point-to-point A2A protocol and no reliance on AI "remembering" to poll
   - **P0 Break-Glass Only**: Tab title `🔴 ! Hugin (N)` + red `!` SVG favicon + Browser `Notification` API (plus optional 1-line terminal `OSC 777` fallback over SSH). No Tern Luau plugin required.
 - **Human Overrides & Respawn Handoff**:
   - Evidence-Gated `Done` restricts **only** AI (`trust=medium`). Humans (`origin=user_direct, trust=high`) can ALWAYS click **`Force Done`** to close any card unconditionally.
+  - **`Take Over`** first moves a running card to `Blocked`, stops its headless worker, and resumes the same session interactively with the card's preset models. No scheduler tick or dependency unlock restarts it; the human hands it back with `Unblock` or `Respawn`.
   - **`Respawn`** restarts a stuck/crashed/drifted worker with an automatic ≤500-token **Attempt Handoff Brief** (objective exit code + last 30 lines of test stderr + `git diff --stat` + human `trust=high` notes). It **preserves the current `ovnfs` checkout by default** unless the human explicitly checks "force reset" (which archives the failed diff summary before resetting), and supports **upgrading `preset`** on respawn.
   - Global Do-Not-Disturb (`仅 P0 破窗`) lives in the topbar rather than per-card `Focus` buttons.
 

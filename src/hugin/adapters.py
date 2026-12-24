@@ -38,6 +38,10 @@ class HarnessAdapter(ABC):
         """Construct the headless invocation argv for this harness."""
 
     @abstractmethod
+    def build_takeover_command(self, card: Card) -> list[str]:
+        """Construct the interactive argv that resumes the card's session for a human."""
+
+    @abstractmethod
     def run_card(
         self,
         card: Card,
@@ -63,6 +67,9 @@ class MockAdapter(HarnessAdapter):
         if resume:
             cmd.append("--resume")
         return cmd
+
+    def build_takeover_command(self, card: Card) -> list[str]:
+        return ["mock-harness", "--card", card.id, "--preset", card.preset, "--resume"]
 
     def run_card(
         self,
@@ -131,25 +138,30 @@ class OmpAdapter(HarnessAdapter):
         presets = load_presets(self._config_dir)
         return presets.get(preset_name)
 
+    def _model_flags(self, preset_name: str) -> list[str]:
+        spec = self._resolve_preset(preset_name)
+        if spec is None:
+            return []
+        return [
+            f"--model={spec.default_model}",
+            f"--smol={spec.smol_model}",
+            f"--slow={spec.slow_model}",
+            f"--plan={spec.plan_model}",
+        ]
+
     def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
-        spec = self._resolve_preset(card.preset)
         cmd = ["omp", "-p", "--wait-async"]
         if resume:
             cmd.append(f"--resume={card.session_id}")
         else:
             cmd.append(f"--session-id={card.session_id}")
-        if spec is not None:
-            cmd.extend(
-                [
-                    f"--model={spec.default_model}",
-                    f"--smol={spec.smol_model}",
-                    f"--slow={spec.slow_model}",
-                    f"--plan={spec.plan_model}",
-                ]
-            )
+        cmd.extend(self._model_flags(card.preset))
         cmd.extend(self._extra_args)
         cmd.append(prompt)
         return cmd
+
+    def build_takeover_command(self, card: Card) -> list[str]:
+        return ["omp", f"--resume={card.session_id}", *self._model_flags(card.preset)]
 
     def run_card(
         self,
@@ -217,6 +229,9 @@ class AcpAdapter(HarnessAdapter):
         if resume:
             cmd.append("--resume")
         return cmd
+
+    def build_takeover_command(self, card: Card) -> list[str]:
+        return ["acp-client", "--session", card.session_id, "--resume"]
 
     def run_card(
         self,

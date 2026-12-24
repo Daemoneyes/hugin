@@ -2,7 +2,9 @@
 # Thinking level is left to OMP's `defaultThinkingLevel: auto`.
 
 [presets.cheap]
-label = "cheap (low cost · mai-2-flash)"
+# default/smol stay on the flash model. `slow` deliberately escalates to the standard tier's default
+# model; it is billed only when something asks for the slow role (@slow, e.g. a reviewer subagent).
+label = "cheap (low cost · mai-2-flash · @slow = sonnet-5.6)"
 harness = "omp"
 default_model = "github-copilot/mai-code-2-flash"
 smol_model = "github-copilot/mai-code-2-flash"

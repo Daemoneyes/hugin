@@ -398,8 +398,9 @@ class BoardStore:
 
     def _unlock_dependents(self, completed_card_id: str) -> list[str]:
         now = self.clock.now()
+        # A blocked_reason marks a human hold (Block / Takeover), which only the human releases.
         rows = self._conn.execute(
-            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ? AND feedback_question IS NULL",
+            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ? AND feedback_question IS NULL AND blocked_reason = ''",
             (completed_card_id, CardStatus.BLOCKED.value),
         ).fetchall()
         unlocked: list[str] = []

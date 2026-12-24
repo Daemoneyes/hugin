@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import WAIT_SECONDS, FakeTern, HeldWorkerAdapter
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from hugin.adapters import MockAdapter, WorkerRunResult, build_attempt_handoff
+from hugin.adapters import MockAdapter, OmpAdapter, WorkerRunResult, build_attempt_handoff
+from hugin.config import init_user_config, load_presets
 from hugin.models import Card, CardStatus, Priority, TrustLevel
 from hugin.router import DecisionRouter, ProbeAnswer, StaticDecisionClient, default_routes_config
 from hugin.runner import WorkerRunner
@@ -375,6 +377,67 @@ def when_approved_sha(ctx: BddCtx, card_id: str, sha: str) -> None:
 @then(parsers.parse('verifying approval at commit_sha "{sha}" succeeds'))
 def then_verify_sha_ok(ctx: BddCtx, sha: str) -> None:
     assert ctx.store.verify_approval_sha("HUG-109", sha) is True
+
+
+@when(parsers.parse('a running card "{card_id}" has an in-flight headless worker'))
+def when_in_flight_worker(ctx: BddCtx, card_id: str, held_worker: HeldWorkerAdapter, tmp_path: Path) -> None:
+    ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING)
+    ctx.runner = WorkerRunner(
+        store=ctx.store, adapter=held_worker, workspace_dir=tmp_path, logs_dir=tmp_path / "logs"
+    )
+    ctx.runner.dispatch(card_id)
+    assert held_worker.spawned.wait(timeout=WAIT_SECONDS)
+
+
+@when(parsers.parse('a running card "{card_id}" is created with preset "{preset}"'))
+def when_running_card_with_preset(ctx: BddCtx, card_id: str, preset: str, tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "cfg"
+    init_user_config(cfg_dir)
+    ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING, preset=preset)
+    ctx.runner = WorkerRunner(
+        store=ctx.store,
+        adapter=OmpAdapter(config_dir=cfg_dir),
+        workspace_dir=tmp_path,
+        config_dir=cfg_dir,
+        logs_dir=tmp_path / "logs",
+    )
+
+
+@when(parsers.parse('a human takes over card "{card_id}"'))
+def when_takeover(ctx: BddCtx, card_id: str, fake_tern: FakeTern) -> None:
+    assert ctx.runner is not None
+    ctx.runner.takeover_card(card_id)
+    ctx.runner.wait_for(card_id, timeout=WAIT_SECONDS)
+
+
+@when("the scheduler picks up unclaimed running cards")
+def when_scheduler_tick(ctx: BddCtx) -> None:
+    assert ctx.runner is not None
+    ctx.runner.dispatch_unclaimed_running_cards()
+
+
+@then(parsers.parse('the headless worker of "{card_id}" is stopped after exactly {turns:d} turn'))
+def then_worker_stopped(ctx: BddCtx, card_id: str, turns: int, held_worker: HeldWorkerAdapter) -> None:
+    assert ctx.runner is not None
+    ctx.runner.wait_for(card_id, timeout=WAIT_SECONDS)
+    assert held_worker.turns == turns
+    assert all(proc.poll() is not None for proc in held_worker.procs)
+
+
+@then(parsers.parse('the Tern session of "{card_id}" resumes omp with the "{preset}" preset models'))
+def then_tern_resume_models(ctx: BddCtx, card_id: str, preset: str, fake_tern: FakeTern, tmp_path: Path) -> None:
+    card = ctx.store.get_card(card_id)
+    assert card is not None
+    spec = load_presets(tmp_path / "cfg")[preset]
+    [launch] = [call for call in fake_tern.calls() if call[:2] == ["new", "session"]]
+    assert launch[launch.index("--") + 1 :] == [
+        "omp",
+        f"--resume={card.session_id}",
+        f"--model={spec.default_model}",
+        f"--smol={spec.smol_model}",
+        f"--slow={spec.slow_model}",
+        f"--plan={spec.plan_model}",
+    ]
 
 
 @then(parsers.parse('verifying approval at commit_sha "{sha}" fails due to head drift'))
