@@ -30,8 +30,12 @@ from hugin.models import (
 )
 
 SECONDS_PER_HOUR = 3600.0
-DEFAULT_DONE_ARCHIVE_HOURS = 24.0
+DEFAULT_DONE_ARCHIVE_HOURS = 72.0
 DEFAULT_BLOCKED_DIM_HOURS = 48.0
+# When a card was last active: a status change, a card update, or a timeline entry (some do not bump updated_at).
+_LAST_ACTIVITY_SQL = (
+    "MAX(status_changed_at, updated_at, COALESCE((SELECT MAX(ts) FROM timeline WHERE card_id = cards.id), 0))"
+)
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PROJECT_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{0,15}$")
 
@@ -561,6 +565,15 @@ class BoardStore:
                     "SELECT * FROM cards WHERE status != ? ORDER BY created_at DESC",
                     (CardStatus.ARCHIVED.value,),
                 ).fetchall()
+            return [self._row_to_card(r) for r in rows]
+
+    def list_finished_cards(self) -> list[Card]:
+        """Done and archived cards, most recently active first."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM cards WHERE status IN (?, ?) ORDER BY {_LAST_ACTIVITY_SQL} DESC",
+                (CardStatus.DONE.value, CardStatus.ARCHIVED.value),
+            ).fetchall()
             return [self._row_to_card(r) for r in rows]
 
     def update_status(
@@ -1101,7 +1114,7 @@ class BoardStore:
             return cur.rowcount
 
     def run_maintenance(self, settings: RuntimeSettings | None = None) -> dict[str, int]:
-        """Dim stale Blocked cards (NEVER delete); archive Done cards after configured window."""
+        """Dim stale Blocked cards (NEVER delete); archive Done cards idle for the configured window."""
         dim_seconds = (settings.blocked_dim_after_hours if settings else DEFAULT_BLOCKED_DIM_HOURS) * SECONDS_PER_HOUR
         arch_seconds = (settings.done_archive_after_hours if settings else DEFAULT_DONE_ARCHIVE_HOURS) * SECONDS_PER_HOUR
         with self._lock:
@@ -1115,10 +1128,10 @@ class BoardStore:
                 (now, CardStatus.BLOCKED.value, now, dim_seconds),
             )
             cur_arch = self._conn.execute(
-                """
+                f"""
                 UPDATE cards
                 SET status = ?, updated_at = ?, status_changed_at = ?, version = version + 1
-                WHERE status = ? AND (? - status_changed_at) >= ?
+                WHERE status = ? AND (? - {_LAST_ACTIVITY_SQL}) >= ?
                 """,
                 (CardStatus.ARCHIVED.value, now, now, CardStatus.DONE.value, now, arch_seconds),
             )
