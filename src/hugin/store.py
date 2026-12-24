@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -18,6 +19,7 @@ from hugin.models import (
     CardStatus,
     Evidence,
     Priority,
+    Project,
     TimelineEntry,
     TrustLevel,
     is_playbook_path,
@@ -26,6 +28,8 @@ from hugin.models import (
 SECONDS_PER_HOUR = 3600.0
 DEFAULT_DONE_ARCHIVE_HOURS = 24.0
 DEFAULT_BLOCKED_DIM_HOURS = 48.0
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PROJECT_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{0,15}$")
 
 
 class Clock(Protocol):
@@ -56,6 +60,18 @@ _SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    prefix TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_sequences (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    last_number INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY,
@@ -91,7 +107,9 @@ CREATE TABLE IF NOT EXISTS cards (
     blocked_reason TEXT NOT NULL DEFAULT '',
     last_output_path TEXT NOT NULL DEFAULT '',
     active_checkout_path TEXT NOT NULL DEFAULT '',
-    active_provider TEXT NOT NULL DEFAULT ''
+    active_provider TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT 'default',
+    project_prefix TEXT NOT NULL DEFAULT 'HUG'
 );
 
 CREATE TABLE IF NOT EXISTS worker_runs (
@@ -145,7 +163,18 @@ CREATE TABLE IF NOT EXISTS overlap_resolutions (
 
 
 class BoardStore:
-    def __init__(self, db_path: Path | str, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        clock: Clock | None = None,
+        *,
+        project_id: str | None = None,
+        project: str | None = None,
+        project_key: str | None = None,
+        project_prefix: str | None = None,
+        prefix: str | None = None,
+        card_prefix: str | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.clock: Clock = clock or WallClock()
@@ -154,6 +183,12 @@ class BoardStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._migrate_columns()
+
+        default_project_id = project_id or project or project_key or "default"
+        default_prefix = project_prefix or prefix or card_prefix or "HUG"
+        self.project_id = self._normalize_project_id(default_project_id)
+        self.project_prefix = self._normalize_project_prefix(default_prefix)
+        self._initialize_project_registry()
         self._conn.commit()
 
     def _migrate_columns(self) -> None:
@@ -165,10 +200,137 @@ class BoardStore:
             "last_output_path": "TEXT NOT NULL DEFAULT ''",
             "active_checkout_path": "TEXT NOT NULL DEFAULT ''",
             "active_provider": "TEXT NOT NULL DEFAULT ''",
+            "project_id": "TEXT NOT NULL DEFAULT 'default'",
+            "project_prefix": "TEXT NOT NULL DEFAULT 'HUG'",
         }
         for col, spec in migrations.items():
             if col not in existing:
                 self._conn.execute(f"ALTER TABLE cards ADD COLUMN {col} {spec}")
+
+    @staticmethod
+    def _normalize_project_id(project_id: str) -> str:
+        value = project_id.strip()
+        if not value or not _PROJECT_ID_RE.fullmatch(value):
+            raise ValueError(f"invalid project_id {project_id!r}")
+        return value
+
+    @staticmethod
+    def _normalize_project_prefix(prefix: str) -> str:
+        value = prefix.strip().upper()
+        if not value or not _PROJECT_PREFIX_RE.fullmatch(value):
+            raise ValueError(f"invalid project prefix {prefix!r}")
+        return value
+
+    def _ensure_project(self, project_id: str, prefix: str, name: str = "") -> None:
+        project_id = self._normalize_project_id(project_id)
+        prefix = self._normalize_project_prefix(prefix)
+        existing = self._conn.execute("SELECT id, prefix FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if existing is not None:
+            if str(existing["prefix"]) != prefix:
+                raise ValueError(
+                    f"project {project_id!r} uses prefix {existing['prefix']!r}, not {prefix!r}"
+                )
+            return
+        prefix_owner = self._conn.execute("SELECT id FROM projects WHERE prefix = ?", (prefix,)).fetchone()
+        if prefix_owner is not None:
+            raise ValueError(f"project prefix {prefix!r} is already used by project {prefix_owner['id']!r}")
+        self._conn.execute(
+            "INSERT INTO projects (id, prefix, name, created_at) VALUES (?, ?, ?, ?)",
+            (project_id, prefix, name, self.clock.now()),
+        )
+        self._conn.execute(
+            "INSERT INTO project_sequences (project_id, last_number) VALUES (?, 0)",
+            (project_id,),
+        )
+
+    def _initialize_project_registry(self) -> None:
+        with self._lock:
+            self._ensure_project(self.project_id, self.project_prefix)
+
+            cards = self._conn.execute("SELECT id, project_id, project_prefix FROM cards").fetchall()
+            for row in cards:
+                card_id = str(row["id"])
+                project_id = str(row["project_id"] or "default")
+                project_prefix = str(row["project_prefix"] or "HUG")
+
+                match = re.match(r"^([A-Z][A-Z0-9]{0,15})-(\d+(?:\.\d+)?)$", card_id)
+                if match:
+                    inferred_prefix = match.group(1)
+                    if project_id == "default" and project_prefix == "HUG" and inferred_prefix != "HUG":
+                        project_id = inferred_prefix.lower()
+                        project_prefix = inferred_prefix
+                        self._conn.execute(
+                            "UPDATE cards SET project_id = ?, project_prefix = ? WHERE id = ?",
+                            (project_id, project_prefix, card_id),
+                        )
+
+                if project_prefix:
+                    try:
+                        self._ensure_project(project_id, project_prefix)
+                    except ValueError:
+                        continue
+
+            projects = self._conn.execute("SELECT id, prefix FROM projects").fetchall()
+            for project in projects:
+                prefix = str(project["prefix"])
+                exact = re.compile(rf"^{re.escape(prefix)}-(\d+)$")
+                maximum = 0
+                for row in self._conn.execute(
+                    "SELECT id FROM cards WHERE project_id = ?", (str(project["id"]),)
+                ).fetchall():
+                    match = exact.fullmatch(str(row["id"]))
+                    if match:
+                        maximum = max(maximum, int(match.group(1)))
+                self._conn.execute(
+                    "UPDATE project_sequences SET last_number = ? WHERE project_id = ?",
+                    (maximum, str(project["id"])),
+                )
+
+    def create_project(self, project_id: str, prefix: str, name: str = "") -> Project:
+        with self._lock:
+            self._ensure_project(project_id, prefix, name)
+            row = self._conn.execute("SELECT id, prefix, name, created_at FROM projects WHERE id = ?", (project_id,)).fetchone()
+            self._conn.commit()
+            if row is None:
+                raise ValueError(f"project {project_id!r} was not created")
+            return Project(
+                id=str(row["id"]),
+                prefix=str(row["prefix"]),
+                name=str(row["name"]),
+                created_at=float(row["created_at"]),
+            )
+
+    def get_project(self, project_id: str) -> Project | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, prefix, name, created_at FROM projects WHERE id = ?",
+                (self._normalize_project_id(project_id),),
+            ).fetchone()
+            return (
+                Project(
+                    id=str(row["id"]),
+                    prefix=str(row["prefix"]),
+                    name=str(row["name"]),
+                    created_at=float(row["created_at"]),
+                )
+                if row
+                else None
+            )
+
+    def list_projects(self) -> list[Project]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, prefix, name, created_at FROM projects ORDER BY created_at, id"
+            ).fetchall()
+            return [
+                Project(
+                    id=str(row["id"]),
+                    prefix=str(row["prefix"]),
+                    name=str(row["name"]),
+                    created_at=float(row["created_at"]),
+                )
+                for row in rows
+            ]
 
     def close(self) -> None:
         with self._lock:
@@ -222,14 +384,23 @@ class BoardStore:
             last_output_path=row["last_output_path"] or "",
             active_checkout_path=row["active_checkout_path"] or "",
             active_provider=row["active_provider"] or "",
+            project_id=row["project_id"] or "default",
+            project_prefix=row["project_prefix"] or "HUG",
         )
 
-    def _next_card_id(self) -> str:
-        row = self._conn.execute("SELECT COUNT(*) AS cnt FROM cards").fetchone()
-        idx = int(row["cnt"]) + 1 if row else 1
-        while self._conn.execute("SELECT 1 FROM cards WHERE id = ?", (f"HUG-{idx}",)).fetchone():
+    def _next_card_id(self, project_id: str, prefix: str) -> str:
+        row = self._conn.execute(
+            "SELECT last_number FROM project_sequences WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        idx = int(row["last_number"] or 0) + 1 if row else 1
+        while self._conn.execute("SELECT 1 FROM cards WHERE id = ?", (f"{prefix}-{idx}",)).fetchone():
             idx += 1
-        return f"HUG-{idx}"
+        self._conn.execute(
+            "UPDATE project_sequences SET last_number = ? WHERE project_id = ?",
+            (idx, project_id),
+        )
+        return f"{prefix}-{idx}"
 
     def create_card(
         self,
@@ -238,6 +409,12 @@ class BoardStore:
         description: str = "",
         workspace_dir: str = "",
         card_id: str | None = None,
+        project_id: str | None = None,
+        project: str | None = None,
+        project_key: str | None = None,
+        project_prefix: str | None = None,
+        prefix: str | None = None,
+        card_prefix: str | None = None,
         priority: Priority = Priority.P1,
         lane: str = "standard",
         status: CardStatus = CardStatus.AWAITING_APPROVAL,
@@ -260,8 +437,39 @@ class BoardStore:
                     raise ValueError(f"parent card {parent_id} not found")
                 if parent.parent_id is not None:
                     raise ValueError("Hugin enforces strictly 1-level subtasks (no 2-level nesting)")
+                card_project_id = parent.project_id
+                card_project_prefix = parent.project_prefix
+                if project_id is not None or project is not None or project_key is not None:
+                    requested_project = project_id or project or project_key
+                    if requested_project and self._normalize_project_id(requested_project) != card_project_id:
+                        raise ValueError("subtasks must belong to the parent project's sequence")
+                if project_prefix is not None or prefix is not None or card_prefix is not None:
+                    requested_prefix = project_prefix or prefix or card_prefix
+                    if requested_prefix and self._normalize_project_prefix(requested_prefix) != card_project_prefix:
+                        raise ValueError("subtasks must use the parent project's prefix")
+            else:
+                card_project_id = self._normalize_project_id(project_id or project or project_key or self.project_id)
+                requested_prefix = project_prefix or prefix or card_prefix
+                if requested_prefix is not None:
+                    card_project_prefix = self._normalize_project_prefix(requested_prefix)
+                else:
+                    existing_project = self._conn.execute(
+                        "SELECT prefix FROM projects WHERE id = ?",
+                        (card_project_id,),
+                    ).fetchone()
+                    if existing_project:
+                        card_project_prefix = self._normalize_project_prefix(str(existing_project["prefix"]))
+                    elif card_id:
+                        explicit_prefix = re.match(r"^([A-Z][A-Z0-9]{0,15})-", card_id.upper())
+                        card_project_prefix = self._normalize_project_prefix(
+                            explicit_prefix.group(1) if explicit_prefix else self.project_prefix
+                        )
+                    else:
+                        card_project_prefix = self._normalize_project_prefix(self.project_prefix)
 
-            cid = card_id or self._next_card_id()
+            self._ensure_project(card_project_id, card_project_prefix)
+
+            cid = card_id or self._next_card_id(card_project_id, card_project_prefix)
             now = self.clock.now()
             sess_id = str(uuid.uuid4())
             self._conn.execute(
@@ -270,8 +478,9 @@ class BoardStore:
                     id, title, description, workspace_dir, priority, lane, status, parent_id, depends_on_id, dimmed,
                     preset, recommended_preset, inject_prompt, recommended_prompt,
                     isolation, recommended_isolation, route_matched, origin, trust,
-                    version, created_at, updated_at, status_changed_at, session_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    version, created_at, updated_at, status_changed_at, session_id,
+                    project_id, project_prefix
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -296,8 +505,24 @@ class BoardStore:
                     now,
                     now,
                     sess_id,
+                    card_project_id,
+                    card_project_prefix,
                 ),
             )
+            if card_id is not None:
+                exact = re.fullmatch(rf"{re.escape(card_project_prefix)}-(\d+)", cid)
+                if exact:
+                    explicit_number = int(exact.group(1))
+                    sequence = self._conn.execute(
+                        "SELECT last_number FROM project_sequences WHERE project_id = ?",
+                        (card_project_id,),
+                    ).fetchone()
+                    current_number = int(sequence["last_number"] or 0) if sequence else 0
+                    if explicit_number > current_number:
+                        self._conn.execute(
+                            "UPDATE project_sequences SET last_number = ? WHERE project_id = ?",
+                            (explicit_number, card_project_id),
+                        )
             self._conn.commit()
             card = self.get_card(cid)
             assert card is not None

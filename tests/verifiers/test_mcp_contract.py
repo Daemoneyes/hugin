@@ -48,6 +48,38 @@ def test_create_card_normalizes_isolation_and_keeps_description(store: BoardStor
     assert card["inject_prompt"] == "prompts/implement.md"
 
 
+def test_project_sequence_persists_after_store_reopen(tmp_path: Path) -> None:
+    db_path = tmp_path / "hugin.sqlite"
+    store = BoardStore(db_path, clock=SimulatedClock())
+    first = store.create_card(title="Alpha 1", project_id="alpha", project_prefix="ALP")
+    store.close()
+
+    reopened = BoardStore(db_path, clock=SimulatedClock())
+    second = reopened.create_card(title="Alpha 2", project_id="alpha", project_prefix="ALP")
+
+    assert first.id == "ALP-1"
+    assert second.id == "ALP-2"
+    reopened.close()
+
+
+def test_create_card_uses_project_scoped_sequences(store: BoardStore) -> None:
+    alpha_one = _payload(
+        _call(store, "board_create_card", {"title": "Alpha 1", "project_id": "alpha", "project_prefix": "ALP"})
+    )["card"]
+    alpha_two = _payload(
+        _call(store, "board_create_card", {"title": "Alpha 2", "project_id": "alpha", "project_prefix": "ALP"})
+    )["card"]
+    beta_one = _payload(
+        _call(store, "board_create_card", {"title": "Beta 1", "project_id": "beta", "project_prefix": "BET"})
+    )["card"]
+
+    assert alpha_one["id"] == "ALP-1"
+    assert alpha_one["project_id"] == "alpha"
+    assert alpha_one["project_prefix"] == "ALP"
+    assert alpha_two["id"] == "ALP-2"
+    assert beta_one["id"] == "BET-1"
+
+
 @pytest.mark.parametrize(
     "bad",
     [

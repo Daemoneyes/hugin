@@ -80,9 +80,13 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--workspace", type=Path, default=Path.cwd())
     p_serve.add_argument("--config-dir", type=Path, default=default_config_dir())
     p_serve.add_argument("--live", action="store_true", help="Execute real headless omp workers on approve/respawn")
+    p_serve.add_argument("--project-id", "--project", dest="project_id", default=None)
+    p_serve.add_argument("--project-prefix", "--prefix", dest="project_prefix", default=None)
 
     p_mcp = sub.add_parser("mcp", help="Run JSON-RPC 2.0 MCP server over stdio")
     p_mcp.add_argument("--db", type=Path, default=_default_db())
+    p_mcp.add_argument("--project-id", "--project", dest="project_id", default=None)
+    p_mcp.add_argument("--project-prefix", "--prefix", dest="project_prefix", default=None)
 
     p_bench = sub.add_parser("bench", help="Run WaitBench-inspired coordination benchmark")
     p_bench.add_argument("--suite", choices=["smoke"], default="smoke")
@@ -90,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     p_exp = sub.add_parser("export", help="Export board cards as plain-text Markdown + JSONL")
     p_exp.add_argument("--db", type=Path, default=_default_db())
     p_exp.add_argument("--out", type=Path, default=Path(".hugin/export"))
+    p_exp.add_argument("--project-id", "--project", dest="project_id", default=None)
+    p_exp.add_argument("--project-prefix", "--prefix", dest="project_prefix", default=None)
 
     p_init = sub.add_parser("init-config", help="Initialize ~/.config/hugin/ presets, routes, and soft prompts")
     p_init.add_argument("--config-dir", type=Path, default=default_config_dir())
@@ -111,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "serve":
-        store = BoardStore(args.db)
+        store = BoardStore(args.db, project_id=args.project_id, project_prefix=args.project_prefix)
         adapter = OmpAdapter(live=args.live, config_dir=args.config_dir)
         runner = WorkerRunner(
             store=store,
@@ -139,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "mcp":
-        store = BoardStore(args.db)
+        store = BoardStore(args.db, project_id=args.project_id, project_prefix=args.project_prefix)
         try:
             serve_mcp_stdio(store)
         finally:
@@ -152,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["all_passed"] else 1
 
     if args.command == "export":
-        store = BoardStore(args.db)
+        store = BoardStore(args.db, project_id=args.project_id, project_prefix=args.project_prefix)
         try:
             written = store.export_plain_text(args.out)
             print(f"Exported {len(written)} files to {args.out}")

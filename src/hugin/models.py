@@ -45,6 +45,22 @@ class TrustLevel(StrEnum):
 
 
 @dataclass(slots=True)
+class Project:
+    id: str
+    prefix: str
+    name: str = ""
+    created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "prefix": self.prefix,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(slots=True)
 class TimelineEntry:
     id: int
     card_id: str
@@ -160,6 +176,16 @@ class Card:
     last_output_path: str = ""
     active_checkout_path: str = ""
     active_provider: str = ""
+    project_id: str = "default"
+    project_prefix: str = "HUG"
+
+    @property
+    def project(self) -> str:
+        return self.project_id
+
+    @property
+    def prefix(self) -> str:
+        return self.project_prefix
 
     @property
     def awaiting_decision(self) -> bool:
@@ -176,6 +202,10 @@ class Card:
             "last_output_path": self.last_output_path,
             "active_checkout_path": self.active_checkout_path,
             "active_provider": self.active_provider,
+            "project_id": self.project_id,
+            "project": self.project_id,
+            "project_prefix": self.project_prefix,
+            "prefix": self.project_prefix,
             "priority": self.priority.value,
             "lane": self.lane,
             "status": self.status.value,

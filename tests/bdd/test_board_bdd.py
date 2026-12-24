@@ -48,6 +48,23 @@ def given_isolated_board(ctx: BddCtx) -> None:
     assert ctx.store is not None
 
 
+@when(parsers.parse('project "{project_id}" with prefix "{prefix}" creates card "{title}"'))
+def when_create_project_card(ctx: BddCtx, project_id: str, prefix: str, title: str) -> None:
+    card = ctx.store.create_card(
+        title=title,
+        project_id=project_id,
+        project_prefix=prefix,
+    )
+    ctx.last_card_id = card.id
+
+
+@then(parsers.parse('project "{project_id}" has card "{card_id}"'))
+def then_project_has_card(ctx: BddCtx, project_id: str, card_id: str) -> None:
+    card = ctx.store.get_card(card_id)
+    assert card is not None
+    assert card.project_id == project_id
+
+
 @given("an isolated Hugin board with default routes config")
 def given_board_with_routes(ctx: BddCtx) -> None:
     ctx.router = DecisionRouter(default_routes_config())

@@ -1,5 +1,14 @@
 Feature: Board Lifecycle, Subtasks, Evidence Gate, and Blocked Aging
 
+  Scenario: Card IDs use independent sequences for each project
+    Given an isolated Hugin board with a simulated clock
+    When project "alpha" with prefix "ALP" creates card "Fix alpha"
+    And project "alpha" with prefix "ALP" creates card "Test alpha"
+    And project "beta" with prefix "BET" creates card "Fix beta"
+    Then project "alpha" has card "ALP-1"
+    And project "alpha" has card "ALP-2"
+    And project "beta" has card "BET-1"
+
   Scenario: 1-level subtask dependency auto-unlocks and 2-level nesting is rejected
     Given an isolated Hugin board with a simulated clock
     When a parent card "HUG-200" is created in lane "deep"

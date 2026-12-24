@@ -71,6 +71,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   .pill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent}
   .pill-p0{background:var(--p0-bg);color:var(--p0);border-color:rgba(239,68,68,.35)}
   .pill-p1{background:var(--p1-bg);color:var(--p1);border-color:rgba(245,158,11,.35)}
+  .pill-p2{background:var(--deep-bg);color:var(--deep);border-color:rgba(59,130,246,.35)}
+  .pill-p3{background:var(--surface-2);color:var(--muted);border-color:var(--border)}
   .pill-deep{background:var(--deep-bg);color:var(--deep);border-color:rgba(59,130,246,.35)}
   .pill-ok{background:var(--ok-bg);color:var(--ok);border-color:rgba(34,197,94,.35)}
   .pill-muted{background:var(--surface-2);color:var(--muted);border-color:var(--border)}
@@ -87,8 +89,6 @@ DASHBOARD_HTML = r"""<!doctype html>
   .sel-wrap select,.comment-in,.field-in{background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:4px 7px}
   .sel-wrap select.overridden{border-color:var(--p1);color:var(--p1)}
   .comment-in{flex:1;min-width:180px}
-  .new-form{background:var(--surface-2);border-bottom:1px solid var(--border);padding:10px 14px;display:none;flex-direction:column;gap:8px}
-  .new-form.open{display:flex}
   .main{display:flex;flex:1;min-height:0;overflow:hidden}
   .queue{width:340px;min-width:280px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:6px}
   .q-group-title{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);padding:6px 4px 2px;display:flex;justify-content:space-between}
@@ -96,6 +96,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   .q-item.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
   .q-item.p0{border-left-color:var(--p0)}
   .q-item.p1{border-left-color:var(--p1)}
+  .q-item.p2{border-left-color:var(--deep)}
+  .q-item.p3{border-left-color:var(--border)}
   .q-item.deep{border-left-color:var(--deep)}
   .q-item.review{border-left-color:var(--ok)}
   .q-item.done{opacity:.65}
@@ -130,25 +132,10 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span id="sseLabel" style="font-size:11px;color:var(--muted);font-weight:400;">SSE Connected</span>
     </div>
     <div class="top-actions">
-      <button class="btn btn-primary" onclick="toggleNewForm()">+ New Task</button>
       <button id="dndBtn" class="btn" onclick="doAction('toggle_dnd','')">🔕 Do Not Disturb (P0 only)</button>
       <button class="btn" onclick="toggleTheme()">Light / Dark Theme</button>
     </div>
   </header>
-  <section id="newCardForm" class="new-form">
-    <div class="inbox-controls">
-      <input id="newTitle" class="field-in" style="flex:2;min-width:240px" placeholder="Task title (e.g. RCA production 5xx / fix race condition)" />
-      <input id="newWs" class="field-in" style="flex:1;min-width:180px" placeholder="Workspace directory (leave blank for server directory)" />
-    </div>
-    <textarea id="newDesc" class="field-in" rows="2" placeholder="Details / ticket links / error stack / starting point..."></textarea>
-    <div class="inbox-controls">
-      <label class="sel-wrap">Preset <select id="newPreset"></select></label>
-      <label class="sel-wrap">Playbook <select id="newPrompt"></select></label>
-      <label class="sel-wrap">Isolation <select id="newIso"></select></label>
-      <button class="btn btn-primary" onclick="submitNewCard()">Create and submit for approval</button>
-      <button class="btn" onclick="toggleNewForm()">Cancel</button>
-    </div>
-  </section>
   <section id="inboxSection" class="inbox"></section>
   <div class="main">
     <aside id="queuePane" class="queue"></aside>
@@ -162,28 +149,13 @@ const INBOX_DRAFTS = {};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function showToast(m){if(!m)return;const e=document.getElementById('toast');e.textContent=m;e.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove('show'),2500)}
 function toggleTheme(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark'}
-function toggleNewForm(){const el=document.getElementById('newCardForm');el.classList.toggle('open');if(el.classList.contains('open')&&STATE)populateNewSelects()}
-function populateNewSelects(){
-  const p=document.getElementById('newPreset'),pr=document.getElementById('newPrompt'),i=document.getElementById('newIso');
-  if(p&&!p.options.length)p.innerHTML=STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v==='standard'?'selected':''}>${esc(l)}</option>`).join('');
-  if(pr&&!pr.options.length)pr.innerHTML=STATE.prompts.map(([v,l])=>`<option value="${esc(v)}">${esc(l)}</option>`).join('');
-  if(i&&!i.options.length)i.innerHTML=STATE.isolations.map(([v,l])=>`<option value="${esc(v)}">${esc(l)}</option>`).join('');
-}
+function priorityClass(p){return p==='P0'?'pill-p0':p==='P1'?'pill-p1':p==='P2'?'pill-p2':p==='P3'?'pill-p3':p==='DEEP'?'pill-deep':'pill-muted'}
+function priorityBadge(p){return `<span class="pill ${priorityClass(p)}">${esc(p)}</span>`}
 async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
-async function refreshState(){const r=await fetch('/api/state');STATE=await r.json();if(!SELECTED_ID&&STATE.cards.length)SELECTED_ID=STATE.cards[0].id;renderAll()}
+async function refreshState(){const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw new Error(`State refresh failed (${r.status})`);STATE=await r.json();if(!SELECTED_ID&&STATE.cards.length)SELECTED_ID=STATE.cards[0].id;renderAll()}
 async function loadReport(id){const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok){const d=await r.json();REPORT_CACHE[id]=d.content||'';renderDetail()}}
 function getDraft(c){if(!INBOX_DRAFTS[c.id])INBOX_DRAFTS[c.id]={preset:c.preset,inject_prompt:c.inject_prompt,isolation:c.isolation,comment:''};return INBOX_DRAFTS[c.id]}
 function updateDraft(id,f,v){const c=STATE.cards.find(x=>x.id===id);if(!c)return;getDraft(c)[f]=v;renderInbox()}
-async function submitNewCard(){
-  const title=document.getElementById('newTitle').value.trim();if(!title)return;
-  const description=document.getElementById('newDesc').value.trim();
-  const workspace_dir=document.getElementById('newWs').value.trim();
-  const preset=document.getElementById('newPreset').value;
-  const inject_prompt=document.getElementById('newPrompt').value;
-  const isolation=document.getElementById('newIso').value;
-  const res=await api('/api/cards',{title,description,workspace_dir,preset,inject_prompt,isolation});
-  if(res.ok){document.getElementById('newTitle').value='';document.getElementById('newDesc').value='';toggleNewForm();if(res.card)SELECTED_ID=res.card.id}
-}
 async function approveCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/approve',{card_id:id,...getDraft(c)});delete INBOX_DRAFTS[id];SELECTED_ID=id}
 async function rejectCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/reject',{card_id:id,comment:getDraft(c).comment});delete INBOX_DRAFTS[id]}
 async function sendComment(id){const i=document.getElementById('commentInput');if(!i||!i.value.trim())return;const t=i.value.trim();i.value='';await api('/api/comment',{card_id:id,text:t})}
@@ -208,7 +180,7 @@ function renderInbox(){
     const custom=STATE.prompts.some(([v])=>v===d.inject_prompt)?'':`<option value="${esc(d.inject_prompt)}" selected>custom text (moved to description on approve)</option>`;
     const prO=custom+STATE.prompts.map(([v,l])=>`<option value="${esc(v)}" ${d.inject_prompt===v?'selected':''}>${esc(l)}${v===c.recommended_prompt?' ★':''}</option>`).join('');
     const iO=STATE.isolations.map(([v,l])=>`<option value="${esc(v)}" ${d.isolation===v?'selected':''}>${esc(l)}${v===c.recommended_isolation?' ★':''}</option>`).join('');
-    return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div><span class="pill ${c.priority==='P0'?'pill-p0':'pill-p1'}">${esc(c.priority)}</span> <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">Isolation <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="Comment (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">Approve and dispatch</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">Reject</button></div></div>`;
+    return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div>${priorityBadge(c.priority)} <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">Isolation <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="Comment (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">Approve and dispatch</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">Reject</button></div></div>`;
   }).join('')+`</div>`;
 }
 function renderQueueGroup(title, items){
@@ -216,7 +188,7 @@ function renderQueueGroup(title, items){
   return `<div class="q-group-title"><span>${esc(title)}</span><span>${items.length}</span></div>`+items.map(c=>{
     const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('force_done','${esc(c.id)}')">✓ Done</button>`:'';
     const blkHint=c.status==='blocked'&&c.blocked_reason?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(c.blocked_reason)}</div>`:'';
-    return `<div class="q-item ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='DEEP'?'deep':'p1'} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta"><span class="pill pill-muted">${esc(c.status)}</span>${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
+    return `<div class="q-item ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta"><span class="pill pill-muted">${esc(c.status)}</span>${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
   }).join('');
 }
 function renderQueue(){
@@ -233,7 +205,7 @@ function renderDetail(){
   const prevActive=document.activeElement;
   const savedInput=(prevActive&&el.contains(prevActive)&&prevActive.id&&(prevActive.tagName==='INPUT'||prevActive.tagName==='TEXTAREA'))?{id:prevActive.id,value:prevActive.value,start:prevActive.selectionStart,end:prevActive.selectionEnd}:null;
   const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
-  if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards. Click “+ New Task” in the top-right to begin.</div>';return}
+  if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards.</div>';return}
   const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div>${esc(t.text)}</div></div>`).join('');
   const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Full output / report</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'Refresh report':'Load full report'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
   const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong>${esc(c.blocked_reason||'None')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="Enter new information to unblock and resume the original OMP session..." onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
@@ -241,7 +213,7 @@ function renderDetail(){
   const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
   const canResume=(c.status==='needs_review'||c.status==='failed');
   const replyBar=canResume?`<div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="Send follow-up instruction and resume worker session..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">Send &amp; Resume</button></div>`:'';
-  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div>${replyBar}`;
+  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div>${replyBar}`;
   if(savedInput){const nextEl=document.getElementById(savedInput.id);if(nextEl){nextEl.value=savedInput.value;nextEl.focus();if(savedInput.start!==null&&savedInput.end!==null){try{nextEl.setSelectionRange(savedInput.start,savedInput.end)}catch{}}}}
 }
 function renderAll(){
@@ -249,9 +221,13 @@ function renderAll(){
   if(d){d.className=STATE.dnd_mode?'btn btn-warn':'btn';d.textContent=STATE.dnd_mode?'🔕 Do Not Disturb (P0 only)':'🔕 Do Not Disturb (P0 only)'}
   updateAttentionProtocol();renderInbox();renderQueue();renderDetail();
 }
+const LIVE_REFRESH_SECONDS = 2;
 const es=new EventSource('/events');
-es.addEventListener('state',ev=>{try{const d=JSON.parse(ev.data);if(d.toast)showToast(d.toast)}catch{}refreshState()});
-refreshState();
+es.onopen=()=>{const label=document.getElementById('sseLabel');if(label)label.textContent='SSE Connected'};
+es.onerror=()=>{const label=document.getElementById('sseLabel');if(label)label.textContent='Live Polling'};
+es.addEventListener('state',ev=>{try{const d=JSON.parse(ev.data);if(d.toast)showToast(d.toast)}catch{}refreshState().catch(()=>{})});
+refreshState().catch(()=>{});
+setInterval(()=>refreshState().catch(()=>{}),LIVE_REFRESH_SECONDS*1000);
 </script>
 </body>
 </html>
@@ -352,6 +328,7 @@ class HuginHTTPServer(ThreadingHTTPServer):
             "presets": [[p.name, p.label] for p in preset_specs.values()],
             "prompts": DEFAULT_PROMPTS,
             "isolations": DEFAULT_ISOLATIONS,
+            "projects": [project.to_dict() for project in self.store.list_projects()],
         }
 
 
@@ -444,6 +421,11 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                     title=str(body["title"]),
                     description=str(body.get("description", "")),
                     workspace_dir=str(body.get("workspace_dir", "")),
+                    project_id=str(body["project_id"]) if body.get("project_id") is not None else None,
+                    project=str(body["project"]) if body.get("project") is not None else None,
+                    project_key=str(body["project_key"]) if body.get("project_key") is not None else None,
+                    project_prefix=str(body["project_prefix"]) if body.get("project_prefix") is not None else None,
+                    prefix=str(body["prefix"]) if body.get("prefix") is not None else None,
                     priority=Priority(str(body.get("priority", "P1"))),
                     status=CardStatus(str(body.get("status", "awaiting_approval"))),
                     preset=str(body.get("preset", "standard")),

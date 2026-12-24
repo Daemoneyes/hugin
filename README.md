@@ -14,6 +14,10 @@ uv run hugin serve --workspace .
 
 Open `http://127.0.0.1:18765`. The default database is `~/.local/share/hugin/hugin.sqlite`; use `--db` to choose another database.
 
+Card IDs are project-scoped. Start a board for a project with `--project-id alpha --project-prefix ALP`; cards
+then use `ALP-1`, `ALP-2`, and so on independently of cards in other projects. The Dashboard and MCP
+`board_create_card` tool also accept `project_id` and `project_prefix` per card.
+
 ## CLI and service commands
 
 ```bash
