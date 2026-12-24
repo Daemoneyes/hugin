@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import plistlib
 from pathlib import Path
 
+import pytest
+
+from hugin import cli
 from hugin.service import (
     MACOS_LABEL,
     build_serve_argv,
@@ -21,6 +25,20 @@ def test_dashboard_is_english() -> None:
     assert not any("\u3400" <= char <= "\u9fff" for char in DASHBOARD_HTML)
     assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_PROMPTS)
     assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_ISOLATIONS)
+
+
+def test_install_omp_integration_exposes_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    result = cli._install_omp_integration(tmp_path / "hugin.sqlite")
+
+    mcp_config = json.loads((tmp_path / ".omp" / "agent" / "mcp.json").read_text(encoding="utf-8"))
+    assert mcp_config["mcpServers"]["hugin"]["args"][-2:] == ["--db", str(tmp_path / "hugin.sqlite")]
+
+    skill_link = tmp_path / ".omp" / "agent" / "skills" / "hugin-orchestrator"
+    assert skill_link.is_symlink()
+    assert skill_link.resolve() == Path(result["skill_target"])
+    assert (skill_link / "SKILL.md").is_file()
 
 
 def test_cross_platform_service_renderers(tmp_path: Path) -> None:

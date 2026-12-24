@@ -316,7 +316,7 @@ class WorkerRunner:
 
             if res.exit_code == 0:
                 ephemeral = card.isolation == "ovnfs_ephemeral"
-                self.store.mark_needs_review(
+                reviewed = self.store.mark_needs_review(
                     card_id=card_id,
                     commit_sha="ephemeral-no-merge" if ephemeral else res.commit_sha,
                     test_cmd=res.test_cmd,
@@ -327,11 +327,13 @@ class WorkerRunner:
                 self.store.finish_worker_run(
                     attempt_id,
                     exit_code=0,
-                    outcome="needs_review",
+                    outcome="awaiting_decision" if reviewed.awaiting_decision else "needs_review",
                     output_path=out_path,
                     stderr_path=err_path,
                 )
-                self._notify(f"{card_id} ready for review")
+                self._notify(
+                    f"{card_id} needs your decision" if reviewed.awaiting_decision else f"{card_id} ready for review"
+                )
             else:
                 self.store.record_attempt_failure(
                     card_id,
@@ -391,6 +393,9 @@ class WorkerRunner:
 
     def unblock_card(self, card_id: str, *, note: str) -> Card:
         """Unblock a Blocked card with human input and resume its omp session."""
+        # A worker that asked for a decision may still be finishing its turn.
+        self.stop_worker(card_id)
+        self.wait_for(card_id)
         card = self.store.unblock_card(card_id, note=note)
         self.dispatch(card_id, reset_ovnfs=False, resume=True, resume_note=note)
         return card

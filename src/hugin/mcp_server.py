@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, TextIO
 
 from hugin.adapters import build_attempt_handoff
-from hugin.models import CardStatus, Priority, TrustLevel
+from hugin.config import load_presets, load_prompt_text
+from hugin.models import (
+    CARD_ID_ENV,
+    DEFAULT_PLAYBOOK,
+    ISOLATION_ALIASES,
+    ISOLATION_MODES,
+    CardStatus,
+    Priority,
+    TrustLevel,
+    is_playbook_path,
+)
 from hugin.store import BoardStore
 
 TOOLS: list[dict[str, Any]] = [
@@ -21,19 +32,28 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "board_create_card",
-        "description": "Create a new ticket card (optional 1-level parent_id and single depends_on_id).",
+        "description": (
+            "Create a new ticket card (optional 1-level parent_id and single depends_on_id). "
+            "Only for splitting off genuinely independent work items. NEVER use it to ask for human "
+            "approval or a decision about your current card; use card_request_decision for that."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "title": {"type": "string"},
+                "description": {"type": "string", "description": "Task instructions for the worker."},
                 "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3", "DEEP"]},
                 "lane": {"type": "string"},
                 "parent_id": {"type": "string"},
                 "depends_on_id": {"type": "string"},
                 "origin": {"type": "string"},
-                "preset": {"type": "string"},
-                "inject_prompt": {"type": "string"},
-                "isolation": {"type": "string"},
+                "preset": {"type": "string", "description": "A preset name from presets.toml."},
+                "inject_prompt": {
+                    "type": "string",
+                    "description": "Playbook file such as prompts/implement.md. Task text goes in description.",
+                },
+                "isolation": {"type": "string", "enum": [*ISOLATION_MODES, *ISOLATION_ALIASES]},
                 "auto_start": {"type": "boolean"},
             },
             "required": ["title"],
@@ -94,7 +114,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "card_request_decision",
-        "description": "Pause and ask the human a concise decision question on the card.",
+        "description": (
+            "Ask the human a concise decision question, attached to YOUR OWN card_id, which pauses the card. "
+            "Do NOT call board_create_card first to make a separate approval card. "
+            "End your turn after calling; you are resumed with the answer."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -119,17 +143,42 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _card_config(args: dict[str, Any]) -> tuple[str, str, str]:
+    """Validate and normalize the preset, playbook, and isolation of a new card."""
+    preset = str(args.get("preset", "standard"))
+    presets = load_presets()
+    if preset not in presets:
+        raise ValueError(f"unknown preset {preset!r}; expected one of {', '.join(presets)}")
+    playbook = str(args.get("inject_prompt", DEFAULT_PLAYBOOK))
+    if not (is_playbook_path(playbook) and load_prompt_text(playbook)):
+        raise ValueError(
+            f"inject_prompt must name an existing playbook such as {DEFAULT_PLAYBOOK}; "
+            "put task instructions in description"
+        )
+    requested = str(args.get("isolation", "ovnfs_mergeable"))
+    isolation = ISOLATION_ALIASES.get(requested, requested)
+    if isolation not in ISOLATION_MODES:
+        raise ValueError(f"unknown isolation {requested!r}; expected one of {', '.join(ISOLATION_MODES)}")
+    return preset, playbook, isolation
+
+
 def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "board_list":
         cards = [c.to_dict() for c in store.list_cards(include_archived=bool(args.get("include_archived", False)))]
         return {"cards": cards}
     if name == "board_create_card":
+        schema = next(t["inputSchema"] for t in TOOLS if t["name"] == name)
+        unknown = args.keys() - schema["properties"].keys()
+        if unknown:
+            raise ValueError(f"unknown arguments: {', '.join(sorted(unknown))}")
+        preset, playbook, isolation = _card_config(args)
         origin = str(args.get("origin", "user_direct"))
         trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
         auto_start = bool(args.get("auto_start", False)) and trust == TrustLevel.HIGH
         status = CardStatus.RUNNING if auto_start else CardStatus.AWAITING_APPROVAL
         card = store.create_card(
             title=str(args["title"]),
+            description=str(args.get("description", "")),
             priority=Priority(str(args.get("priority", "P1"))),
             lane=str(args.get("lane", "standard")),
             status=status,
@@ -137,9 +186,9 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             depends_on_id=args.get("depends_on_id"),
             origin=origin,
             trust=trust,
-            preset=str(args.get("preset", "standard")),
-            inject_prompt=str(args.get("inject_prompt", "prompts/implement.md")),
-            isolation=str(args.get("isolation", "ovnfs_mergeable")),
+            preset=preset,
+            inject_prompt=playbook,
+            isolation=isolation,
         )
         return {"card": card.to_dict()}
     if name == "board_get_card":
@@ -184,7 +233,11 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         )
         return {"card": card.to_dict()}
     if name == "card_request_decision":
-        card = store.request_feedback(str(args["card_id"]), str(args["question"]))
+        cid = str(args["card_id"])
+        own = os.environ.get(CARD_ID_ENV)
+        if own and cid != own:
+            raise ValueError(f"card_request_decision is limited to your own card {own}, not {cid}")
+        card = store.request_feedback(cid, str(args["question"]))
         return {"card": card.to_dict()}
     if name == "card_flag_conflict":
         overlaps = store.declare_active_paths(str(args["card_id"]), [str(p) for p in args["paths"]])

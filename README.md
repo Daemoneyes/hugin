@@ -26,7 +26,8 @@ uv run hugin bench --suite smoke
 uv run hugin service install|status|restart|stop|uninstall
 ```
 
-To register Hugin with OMP, run `uv run hugin install-omp`.
+To register Hugin with OMP, run `uv run hugin install-omp`. This exposes the Hugin MCP tools,
+`/hugin` extension, and the thin `hugin-orchestrator` OMP skill.
 
 ## MCP tools
 

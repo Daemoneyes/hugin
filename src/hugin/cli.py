@@ -13,6 +13,7 @@ from hugin.adapters import OmpAdapter
 from hugin.bench import run_smoke_suite
 from hugin.config import default_config_dir, init_user_config
 from hugin.mcp_server import serve_mcp_stdio
+from hugin.models import CARD_ID_ENV
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
 from hugin.service import install_service, service_action
@@ -38,6 +39,8 @@ def _install_omp_integration(db_path: Path) -> dict[str, Any]:
     servers["hugin"] = {
         "command": sys.executable,
         "args": ["-m", "hugin.cli", "mcp", "--db", str(db_path)],
+        # Declaring it gives each card's session its own server process with the right identity.
+        "env": {CARD_ID_ENV: f"${{{CARD_ID_ENV}:-}}"},
     }
     mcp_path.write_text(json.dumps(mcp_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -49,7 +52,21 @@ def _install_omp_integration(db_path: Path) -> dict[str, Any]:
             ext_dst.unlink()
     if ext_src.exists() and not ext_dst.exists():
         os.symlink(ext_src, ext_dst)
-    return {"mcp_json": str(mcp_path), "extension_link": str(ext_dst), "extension_target": str(ext_src)}
+
+    skill_src = _repo_root() / "integrations" / "omp" / "hugin-orchestrator"
+    skill_dst = omp_dir / "skills" / "hugin-orchestrator"
+    skill_dst.parent.mkdir(parents=True, exist_ok=True)
+    if skill_dst.is_symlink():
+        skill_dst.unlink()
+    if skill_src.exists() and not skill_dst.exists():
+        os.symlink(skill_src, skill_dst)
+    return {
+        "mcp_json": str(mcp_path),
+        "extension_link": str(ext_dst),
+        "extension_target": str(ext_src),
+        "skill_link": str(skill_dst),
+        "skill_target": str(skill_src),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -78,7 +95,10 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--config-dir", type=Path, default=default_config_dir())
     p_init.add_argument("--force", action="store_true")
 
-    p_omp = sub.add_parser("install-omp", help="Register hugin MCP and /hugin extension in ~/.omp/agent/")
+    p_omp = sub.add_parser(
+        "install-omp",
+        help="Register hugin MCP, /hugin extension, and orchestrator skill in ~/.omp/agent/",
+    )
     p_omp.add_argument("--db", type=Path, default=_default_db())
 
     p_svc = sub.add_parser("service", help="Manage cross-platform user background service (macOS/Linux/Windows)")

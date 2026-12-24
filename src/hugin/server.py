@@ -205,7 +205,8 @@ function renderInbox(){
   el.innerHTML=`<div class="inbox-head"><div class="inbox-title">Decision Inbox <span class="pill pill-p1">${pending.length} Pending</span></div></div><div class="inbox-list">`+pending.map(c=>{
     const d=getDraft(c);
     const pO=STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${d.preset===v?'selected':''}>${esc(l)}${v===c.recommended_preset?' ★':''}</option>`).join('');
-    const prO=STATE.prompts.map(([v,l])=>`<option value="${esc(v)}" ${d.inject_prompt===v?'selected':''}>${esc(l)}${v===c.recommended_prompt?' ★':''}</option>`).join('');
+    const custom=STATE.prompts.some(([v])=>v===d.inject_prompt)?'':`<option value="${esc(d.inject_prompt)}" selected>custom text (moved to description on approve)</option>`;
+    const prO=custom+STATE.prompts.map(([v,l])=>`<option value="${esc(v)}" ${d.inject_prompt===v?'selected':''}>${esc(l)}${v===c.recommended_prompt?' ★':''}</option>`).join('');
     const iO=STATE.isolations.map(([v,l])=>`<option value="${esc(v)}" ${d.isolation===v?'selected':''}>${esc(l)}${v===c.recommended_isolation?' ★':''}</option>`).join('');
     return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div><span class="pill ${c.priority==='P0'?'pill-p0':'pill-p1'}">${esc(c.priority)}</span> <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">Isolation <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="Comment (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">Approve and dispatch</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">Reject</button></div></div>`;
   }).join('')+`</div>`;
@@ -229,14 +230,19 @@ function renderQueue(){
 }
 function renderDetail(){
   const el=document.getElementById('detailPane');
+  const prevActive=document.activeElement;
+  const savedInput=(prevActive&&el.contains(prevActive)&&prevActive.id&&(prevActive.tagName==='INPUT'||prevActive.tagName==='TEXTAREA'))?{id:prevActive.id,value:prevActive.value,start:prevActive.selectionStart,end:prevActive.selectionEnd}:null;
   const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
   if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards. Click “+ New Task” in the top-right to begin.</div>';return}
   const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div>${esc(t.text)}</div></div>`).join('');
   const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Full output / report</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'Refresh report':'Load full report'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
-  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong>${esc(c.blocked_reason||'None')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="Enter new information to unblock and resume the original OMP session..." /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock and resume</button></div></div>`:'';
+  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong>${esc(c.blocked_reason||'None')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="Enter new information to unblock and resume the original OMP session..." onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
   const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="Explain where the card is blocked (this will stop the background OMP worker)..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">Confirm Blocked</button></div></div>`:'';
   const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
-  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div><div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="Add a high-trust human note (trust=high)..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">Send</button></div>`;
+  const canResume=(c.status==='needs_review'||c.status==='failed');
+  const replyBar=canResume?`<div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="Send follow-up instruction and resume worker session..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">Send &amp; Resume</button></div>`:'';
+  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div>${replyBar}`;
+  if(savedInput){const nextEl=document.getElementById(savedInput.id);if(nextEl){nextEl.value=savedInput.value;nextEl.focus();if(savedInput.start!==null&&savedInput.end!==null){try{nextEl.setSelectionRange(savedInput.start,savedInput.end)}catch{}}}}
 }
 function renderAll(){
   const d=document.getElementById('dndBtn');
@@ -467,11 +473,19 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                 self.server.broadcast("state", {"toast": f"{cid} rejected"})
             elif path == "/api/comment":
                 cid = str(body["card_id"])
-                store.append_timeline(
-                    cid, kind="human", actor="You (trust=high)", text=str(body["text"]), trust=TrustLevel.HIGH
-                )
-                store.clear_feedback(cid)
-                self.server.broadcast("state", {"toast": f"Comment added to {cid}"})
+                text = str(body["text"])
+                commented = store.get_card(cid)
+                if commented is not None and (
+                    commented.awaiting_decision
+                    or commented.status in (CardStatus.NEEDS_REVIEW, CardStatus.FAILED, CardStatus.BLOCKED)
+                ):
+                    if self.server.runner is not None:
+                        self.server.runner.unblock_card(cid, note=text)
+                    else:
+                        store.unblock_card(cid, note=text)
+                    self.server.broadcast("state", {"toast": f"{cid} resumed with follow-up"})
+                else:
+                    raise ValueError(f"{cid} is not awaiting reply or resumable")
             elif path == "/api/action":
                 kind = str(body.get("kind", ""))
                 cid = str(body.get("card_id", ""))

@@ -20,3 +20,18 @@ Feature: Execution Safety, Overlap Guard, Respawn Handoff, and Version-Bound App
     When a running card "HUG-109" is approved at commit_sha "abc1234"
     Then verifying approval at commit_sha "abc1234" succeeds
     And verifying approval at commit_sha "def9999" fails due to head drift
+
+  Scenario: A decision request pauses the worker until the human answers
+    Given an isolated Hugin board with a simulated clock
+    When a worker on running card "HUG-120" asks "Which region?" and exits cleanly
+    Then card "HUG-120" has status "blocked"
+    And card "HUG-120" still shows question "Which region?" and keeps its checkout
+    When a human answers "Use region two" on card "HUG-120"
+    Then card "HUG-120" has status "needs_review"
+    And the resumed worker on card "HUG-120" received "Use region two"
+
+  Scenario: Custom task instructions survive a playbook selection at approval
+    Given an isolated Hugin board with a simulated clock
+    When a legacy card "HUG-121" stores "Only touch the parser" as its playbook
+    And a human approves card "HUG-121" selecting playbook "prompts/review.md"
+    Then card "HUG-121" uses playbook "prompts/review.md" and its description keeps "Only touch the parser"

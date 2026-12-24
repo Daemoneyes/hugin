@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hugin.config import PresetSpec, RuntimeSettings, load_presets, load_settings
-from hugin.models import AttemptHandoff, Card, TrustLevel
+from hugin.models import CARD_ID_ENV, AttemptHandoff, Card, TrustLevel
 from hugin.store import BoardStore
 
 GIT_PROBE_TIMEOUT_SECONDS = 5.0
@@ -178,6 +179,7 @@ class OmpAdapter(HarnessAdapter):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
+            env={**os.environ, CARD_ID_ENV: card.id},
         )
         if on_spawn is not None:
             on_spawn(proc)

@@ -11,7 +11,17 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from hugin.config import RuntimeSettings
-from hugin.models import AttemptHandoff, Card, CardStatus, Evidence, Priority, TimelineEntry, TrustLevel
+from hugin.models import (
+    DEFAULT_PLAYBOOK,
+    AttemptHandoff,
+    Card,
+    CardStatus,
+    Evidence,
+    Priority,
+    TimelineEntry,
+    TrustLevel,
+    is_playbook_path,
+)
 
 SECONDS_PER_HOUR = 3600.0
 DEFAULT_DONE_ARCHIVE_HOURS = 24.0
@@ -389,7 +399,7 @@ class BoardStore:
     def _unlock_dependents(self, completed_card_id: str) -> list[str]:
         now = self.clock.now()
         rows = self._conn.execute(
-            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ?",
+            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ? AND feedback_question IS NULL",
             (completed_card_id, CardStatus.BLOCKED.value),
         ).fetchall()
         unlocked: list[str] = []
@@ -437,7 +447,7 @@ class BoardStore:
                 },
                 ensure_ascii=False,
             )
-            passed = exit_code == 0 and bool(commit_sha.strip())
+            passed = exit_code == 0 and bool(commit_sha.strip()) and not card.awaiting_decision
             new_status = CardStatus.DONE if passed else card.status
             self._conn.execute(
                 """
@@ -456,7 +466,12 @@ class BoardStore:
                     card_id,
                 ),
             )
-            verdict = "PASSED (transitioned to done)" if passed else f"REJECTED (exit={exit_code}, remains {card.status.value})"
+            if passed:
+                verdict = "PASSED (transitioned to done)"
+            elif exit_code == 0 and card.awaiting_decision:
+                verdict = "HELD (human decision pending)"
+            else:
+                verdict = f"REJECTED (exit={exit_code}, remains {card.status.value})"
             self._conn.execute(
                 "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
                 (card_id, now, "ai", "Verifier Gate", f"Evidence {verdict}: {summary}", TrustLevel.MEDIUM.value),
@@ -513,23 +528,32 @@ class BoardStore:
             new_preset = preset or card.preset
             new_prompt = inject_prompt or card.inject_prompt
             new_iso = isolation or card.isolation
+            description = card.description
+            recommended_prompt = card.recommended_prompt
+            # Free-form text stored as the playbook is task instructions: keep it in the description.
+            if not is_playbook_path(card.inject_prompt):
+                description = "\n\n".join(p for p in (description.strip(), card.inject_prompt.strip()) if p)
+                if new_prompt == card.inject_prompt:
+                    new_prompt = DEFAULT_PLAYBOOK
+            if not is_playbook_path(recommended_prompt):
+                recommended_prompt = DEFAULT_PLAYBOOK
 
             changes: list[str] = []
             if new_preset != card.recommended_preset:
                 changes.append(f"preset: {card.recommended_preset} -> {new_preset}")
-            if new_prompt != card.recommended_prompt:
-                changes.append(f"prompt: {card.recommended_prompt} -> {new_prompt}")
+            if new_prompt != recommended_prompt:
+                changes.append(f"prompt: {recommended_prompt} -> {new_prompt}")
             if new_iso != card.recommended_isolation:
                 changes.append(f"isolation: {card.recommended_isolation} -> {new_iso}")
 
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, preset = ?, inject_prompt = ?, isolation = ?,
+                SET status = ?, preset = ?, inject_prompt = ?, isolation = ?, description = ?,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
-                (CardStatus.RUNNING.value, new_preset, new_prompt, new_iso, now, now, card_id),
+                (CardStatus.RUNNING.value, new_preset, new_prompt, new_iso, description, now, now, card_id),
             )
             if changes:
                 self._conn.execute(
@@ -562,7 +586,8 @@ class BoardStore:
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, updated_at = ?, status_changed_at = ?, version = version + 1
+                SET status = ?, feedback_question = NULL, updated_at = ?, status_changed_at = ?,
+                    version = version + 1
                 WHERE id = ?
                 """,
                 (CardStatus.BLOCKED.value, now, now, card_id),
@@ -593,7 +618,10 @@ class BoardStore:
         diff_stat: str = "",
         diff_text: str = "",
     ) -> Card:
-        """Transition a completed worker turn to needs_review until human accepts or verifier passes."""
+        """Transition a completed worker turn to needs_review until human accepts or verifier passes.
+
+        A card with a pending decision request stays blocked; only the turn output is recorded.
+        """
         with self._lock:
             card = self.get_card(card_id)
             if card is None:
@@ -610,6 +638,7 @@ class BoardStore:
                 },
                 ensure_ascii=False,
             )
+            waiting = card.awaiting_decision
             self._conn.execute(
                 """
                 UPDATE cards
@@ -617,11 +646,20 @@ class BoardStore:
                     last_output_path = ?, updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
-                (CardStatus.NEEDS_REVIEW.value, ev_json, diff_stat, output_path, now, now, card_id),
+                (
+                    (card.status if waiting else CardStatus.NEEDS_REVIEW).value,
+                    ev_json,
+                    diff_stat,
+                    output_path,
+                    now,
+                    card.status_changed_at if waiting else now,
+                    card_id,
+                ),
             )
+            label = "Paused awaiting your decision" if waiting else "Ready for review"
             self._conn.execute(
                 "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
-                (card_id, now, "ai", "Worker Output", f"Ready for review: {summary}", TrustLevel.MEDIUM.value),
+                (card_id, now, "ai", "Worker Output", f"{label}: {summary}", TrustLevel.MEDIUM.value),
             )
             self._conn.commit()
             updated = self.get_card(card_id)
@@ -647,7 +685,7 @@ class BoardStore:
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, blocked_reason = ?, dimmed = 0,
+                SET status = ?, blocked_reason = ?, feedback_question = NULL, dimmed = 0,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
@@ -673,7 +711,7 @@ class BoardStore:
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, blocked_reason = '', dimmed = 0,
+                SET status = ?, blocked_reason = '', feedback_question = NULL, dimmed = 0,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
@@ -970,7 +1008,8 @@ class BoardStore:
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, dimmed = 0, preset = ?, updated_at = ?, status_changed_at = ?, version = version + 1
+                SET status = ?, dimmed = 0, preset = ?, blocked_reason = '', feedback_question = NULL,
+                    updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
                 (CardStatus.RUNNING.value, target_preset, now, now, card_id),
@@ -1000,11 +1039,24 @@ class BoardStore:
         return card.approved_sha == current_head_sha
 
     def request_feedback(self, card_id: str, question: str) -> Card:
+        """Pause the card in Blocked until a human answers; the active checkout is kept."""
         with self._lock:
+            current = self.get_card(card_id)
+            if current is None:
+                raise ValueError(f"card {card_id} not found")
+            if current.status in (CardStatus.AWAITING_APPROVAL, CardStatus.DONE, CardStatus.ARCHIVED):
+                raise ValueError(f"card {card_id} is {current.status.value}; it has no worker to pause")
+            if not question.strip():
+                raise ValueError("question must not be empty")
             now = self.clock.now()
             self._conn.execute(
-                "UPDATE cards SET feedback_question = ?, updated_at = ? WHERE id = ?",
-                (question, now, card_id),
+                """
+                UPDATE cards
+                SET status = ?, feedback_question = ?, blocked_reason = ?, dimmed = 0,
+                    updated_at = ?, status_changed_at = ?, version = version + 1
+                WHERE id = ?
+                """,
+                (CardStatus.BLOCKED.value, question, question, now, now, card_id),
             )
             self._conn.execute(
                 "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",

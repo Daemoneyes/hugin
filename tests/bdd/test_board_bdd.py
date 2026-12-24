@@ -9,9 +9,10 @@ from typing import Any
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from hugin.adapters import build_attempt_handoff
-from hugin.models import CardStatus, Priority, TrustLevel
+from hugin.adapters import MockAdapter, WorkerRunResult, build_attempt_handoff
+from hugin.models import Card, CardStatus, Priority, TrustLevel
 from hugin.router import DecisionRouter, ProbeAnswer, StaticDecisionClient, default_routes_config
+from hugin.runner import WorkerRunner
 from hugin.store import BoardStore, SimulatedClock
 
 scenarios("../features/board_lifecycle.feature")
@@ -29,6 +30,8 @@ class BddCtx:
     last_card_id: str | None = None
     last_overlaps: list[dict[str, Any]] = field(default_factory=list)
     last_handoff: Any = None
+    runner: WorkerRunner | None = None
+    adapter: _AskingAdapter | None = None
 
 
 @pytest.fixture
@@ -377,3 +380,72 @@ def then_verify_sha_ok(ctx: BddCtx, sha: str) -> None:
 @then(parsers.parse('verifying approval at commit_sha "{sha}" fails due to head drift'))
 def then_verify_sha_fail(ctx: BddCtx, sha: str) -> None:
     assert ctx.store.verify_approval_sha("HUG-109", sha) is False
+
+
+class _AskingAdapter(MockAdapter):
+    """Asks for a decision on the first turn and records every prompt it receives."""
+
+    def __init__(self, store: BoardStore, question: str) -> None:
+        super().__init__()
+        self.store = store
+        self.question = question
+        self.prompts: list[str] = []
+
+    def run_card(self, card: Card, *, cwd: str, prompt: str, resume: bool = False, on_spawn: Any = None) -> WorkerRunResult:
+        self.prompts.append(prompt)
+        if not resume:
+            self.store.request_feedback(card.id, self.question)
+        return super().run_card(card, cwd=cwd, prompt=prompt, resume=resume)
+
+
+@when(parsers.parse('a worker on running card "{card_id}" asks "{question}" and exits cleanly'))
+def when_worker_asks(ctx: BddCtx, card_id: str, question: str) -> None:
+    ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING)
+    workdir = ctx.store.db_path.parent
+    ctx.adapter = _AskingAdapter(ctx.store, question)
+    ctx.runner = WorkerRunner(store=ctx.store, adapter=ctx.adapter, workspace_dir=workdir, logs_dir=workdir / "logs")
+    ctx.runner.dispatch(card_id)
+    ctx.runner.wait_for(card_id)
+
+
+@then(parsers.parse('card "{card_id}" still shows question "{question}" and keeps its checkout'))
+def then_question_and_checkout(ctx: BddCtx, card_id: str, question: str) -> None:
+    card = ctx.store.get_card(card_id)
+    assert card is not None
+    assert card.feedback_question == question
+    assert card.blocked_reason == question
+    assert card.active_checkout_path
+
+
+@when(parsers.parse('a human answers "{answer}" on card "{card_id}"'))
+def when_human_answers(ctx: BddCtx, answer: str, card_id: str) -> None:
+    assert ctx.runner is not None
+    ctx.runner.unblock_card(card_id, note=answer)
+    ctx.runner.wait_for(card_id)
+
+
+@then(parsers.parse('the resumed worker on card "{card_id}" received "{answer}"'))
+def then_resumed_with_answer(ctx: BddCtx, card_id: str, answer: str) -> None:
+    assert ctx.adapter is not None
+    assert answer in ctx.adapter.prompts[-1]
+    card = ctx.store.get_card(card_id)
+    assert card is not None
+    assert card.feedback_question is None
+
+
+@when(parsers.parse('a legacy card "{card_id}" stores "{text}" as its playbook'))
+def when_legacy_card(ctx: BddCtx, card_id: str, text: str) -> None:
+    ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", inject_prompt=text)
+
+
+@when(parsers.parse('a human approves card "{card_id}" selecting playbook "{playbook}"'))
+def when_approve_playbook(ctx: BddCtx, card_id: str, playbook: str) -> None:
+    ctx.store.approve_card(card_id=card_id, inject_prompt=playbook)
+
+
+@then(parsers.parse('card "{card_id}" uses playbook "{playbook}" and its description keeps "{text}"'))
+def then_description_keeps(ctx: BddCtx, card_id: str, playbook: str, text: str) -> None:
+    card = ctx.store.get_card(card_id)
+    assert card is not None
+    assert card.inject_prompt == playbook
+    assert text in card.description

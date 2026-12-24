@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+# Environment variable naming the card a worker process (and its MCP server) belongs to.
+CARD_ID_ENV = "HUGIN_CARD_ID"
+DEFAULT_PLAYBOOK = "prompts/implement.md"
+ISOLATION_MODES = ("ovnfs_ephemeral", "ovnfs_mergeable", "host_direct")
+ISOLATION_ALIASES = {"ovnfs": "ovnfs_mergeable"}
+_PLAYBOOK_PATH = re.compile(r"prompts/[\w.-]+\.md")
+
+
+def is_playbook_path(value: str) -> bool:
+    """True for a playbook file reference; anything else is free-form task text."""
+    return _PLAYBOOK_PATH.fullmatch(value) is not None
 
 
 class Priority(StrEnum):
@@ -147,6 +160,11 @@ class Card:
     last_output_path: str = ""
     active_checkout_path: str = ""
     active_provider: str = ""
+
+    @property
+    def awaiting_decision(self) -> bool:
+        """The worker asked a question and is paused until the human answers."""
+        return self.status == CardStatus.BLOCKED and bool(self.feedback_question)
 
     def to_dict(self, timeline: list[TimelineEntry] | None = None, overlap: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
