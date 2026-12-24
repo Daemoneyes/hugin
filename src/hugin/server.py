@@ -55,6 +55,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Hugin</title>
+<script src="/static/mermaid.min.js"></script>
 <link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23312e81'/%3E%3Cstop offset='1' stop-color='%230f172a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M13.5 5L19.8 4.6 28.8 8 27 9.6 20.8 10.2 23.2 11.4 18.6 12.6 19.6 16.8 15.2 21.8 10 27.2 8.2 25.4 12 20.2 4 17.6 9.8 15.2 5.4 11.8 11.8 11 12.8 7.4Z' fill='%23f8fafc'/%3E%3Cpolygon points='15.4,7 19.4,7.5 18.2,9.2 15.8,8.6' fill='%231e1b4b'/%3E%3C/svg%3E" />
 <style>
   :root {
@@ -168,6 +169,14 @@ DASHBOARD_HTML = r"""<!doctype html>
   .md blockquote{margin:8px 0;padding:4px 10px;border-left:3px solid var(--border);color:var(--muted)}
   .md a{color:var(--accent)}
   .md hr{border:0;border-top:1px solid var(--border);margin:10px 0}
+  .mermaid-block{display:block;overflow-x:auto;margin:10px 0;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);text-align:center}
+  .mermaid-block svg{max-width:100%;height:auto}
+  .mermaid-error{display:block;margin:10px 0;padding:10px;border:1px solid var(--p0);border-radius:8px;background:var(--p0-bg);overflow-x:auto;color:var(--fg)}
+  .mermaid-error code{white-space:pre;font-family:var(--mono)}
+  .callout{margin:10px 0;padding:10px 12px;border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:8px;background:var(--surface-2)}
+  .callout-title{font-weight:700;margin-bottom:4px}
+  .callout-note{border-left-color:#60a5fa}.callout-tip{border-left-color:#4ade80}.callout-important{border-left-color:#a78bfa}.callout-warning{border-left-color:#fb923c}.callout-caution{border-left-color:#fb7185}
+  [data-theme="daylight"] .mermaid-block,[data-theme="daylight"] .callout{background:#f8fafc}
   .brief{min-width:0}
   .brief-clamped{max-height:168px;overflow:hidden}
   .brief-toggle{align-self:flex-start;padding:0;color:var(--accent);border:0;background:none;font-size:12px;cursor:pointer}
@@ -252,15 +261,34 @@ const INBOX_DRAFTS = {};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function showToast(m){if(!m)return;const e=document.getElementById('toast');e.textContent=m;e.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove('show'),2500)}
 function toggleTheme(){const next=document.documentElement.dataset.theme==='daylight'?'midnight':'daylight';applyTheme(next)}
-function applyTheme(theme){document.documentElement.dataset.theme=theme;try{localStorage.setItem('hugin-theme',theme)}catch{}const b=document.getElementById('themeBtn');if(b)b.textContent=theme==='daylight'?'Midnight Slate':'Daylight';if(window.__drawerOpen)renderDrawer()}
+function applyTheme(theme){document.documentElement.dataset.theme=theme;try{localStorage.setItem('hugin-theme',theme)}catch{}const b=document.getElementById('themeBtn');if(b)b.textContent=theme==='daylight'?'Midnight Slate':'Daylight';if(window.__drawerOpen)renderDrawer();renderMermaidIn(document)}
 function initTheme(){let theme='midnight';try{theme=localStorage.getItem('hugin-theme')||'midnight'}catch{}applyTheme(theme)}
 let DRAWER_RAW=false,DRAWER_REPORT=null,DRAWER_CARD=null;
+let MERMAID_INITIALIZED_THEME=null;
+function renderMermaidIn(root){
+  if(!root||typeof root.querySelectorAll!=='function')return;
+  const nodes=[...root.querySelectorAll('.mermaid-block[data-mermaid]')];
+  nodes.forEach(node=>{if(!node.dataset.mermaidSrc)node.dataset.mermaidSrc=node.textContent||''});
+  if(!nodes.length)return;
+  if(!window.mermaid||typeof window.mermaid.render!=='function'||typeof window.mermaid.initialize!=='function'){
+    nodes.forEach(node=>{const src=node.dataset.mermaidSrc||'';node.innerHTML=`<pre class="mermaid-error"><code>${esc(src)}</code></pre>`});
+    return;
+  }
+  const theme=document.documentElement.dataset.theme==='daylight'?'default':'dark';
+  if(MERMAID_INITIALIZED_THEME!==theme){window.mermaid.initialize({startOnLoad: false, securityLevel: 'strict', theme});MERMAID_INITIALIZED_THEME=theme}
+  nodes.forEach((node,index)=>{
+    const src=node.dataset.mermaidSrc||'';
+    node.innerHTML='';
+    const id=`hugin-mermaid-${Date.now()}-${index}`;
+    Promise.resolve(window.mermaid.render(id,src)).then(result=>{node.innerHTML=result?.svg||''}).catch(()=>{node.innerHTML=`<pre class="mermaid-error"><code>${esc(src)}</code></pre>`});
+  });
+}
 function sanitizeSvg(html){return String(html).replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/\s(?:on\w+)\s*=\s*(['"]).*?\1/gi,'').replace(/javascript:/gi,'')}
 function openDrawer(id){const c=STATE.cards.find(x=>x.id===id)||STATE.cards[0];if(!c)return;DRAWER_CARD=c;DRAWER_REPORT=c.last_output_path?reportUi(id).report:null;if(!DRAWER_REPORT&&c.last_output_path)loadReport(id,reportKey(c),true);const d=document.getElementById('docDrawer'),b=document.getElementById('drawerBg');d.classList.add('open');b.classList.add('open');d.setAttribute('aria-hidden','false');window.__drawerOpen=true;renderDrawer();}
 function closeDrawer(){const d=document.getElementById('docDrawer'),b=document.getElementById('drawerBg');d.classList.remove('open');b.classList.remove('open');d.setAttribute('aria-hidden','true');window.__drawerOpen=false}
 function toggleDrawerRaw(){DRAWER_RAW=!DRAWER_RAW;renderDrawer()}
 async function copyDrawerRaw(){const text=DRAWER_RAW?(DRAWER_REPORT?.content||''):(DRAWER_REPORT?.content||'');try{await navigator.clipboard.writeText(text);showToast('Copied')}catch{showToast('Copy unavailable')}}
-function renderDrawer(){if(!DRAWER_CARD)return;const c=DRAWER_CARD,body=document.getElementById('drawerBody'),toc=document.getElementById('drawerToc');document.getElementById('drawerTitle').textContent=`${c.id} · ${c.title}`;const raw=DRAWER_REPORT?.content||'';const html=DRAWER_REPORT?.html||'<div class="q-meta">Loading report…</div>';body.innerHTML=DRAWER_RAW?`<pre class="report-pre">${esc(raw)}</pre>`:`<div class="md">${sanitizeSvg(html)}</div>`;const hs=[...body.querySelectorAll('h1,h2,h3,h4,h5,h6')];toc.innerHTML=hs.map((h,i)=>{h.id=h.id||`doc-heading-${i}`;return `<a href="#${h.id}" onclick="document.getElementById('${h.id}')?.scrollIntoView()">${esc(h.textContent)}</a>`}).join('')||'<span class="q-meta">No headings</span>';document.getElementById('drawerFoot').textContent=`${raw?raw.length:0} chars · ${esc(c.kind||'CHORE')} · ${esc(c.status||'')}`;document.getElementById('drawerRawBtn').textContent=DRAWER_RAW?'Rendered view':'Raw Markdown'}
+function renderDrawer(){if(!DRAWER_CARD)return;const c=DRAWER_CARD,body=document.getElementById('drawerBody'),toc=document.getElementById('drawerToc');document.getElementById('drawerTitle').textContent=`${c.id} · ${c.title}`;const raw=DRAWER_REPORT?.content||'';const html=DRAWER_REPORT?.html||'<div class="q-meta">Loading report…</div>';body.innerHTML=DRAWER_RAW?`<pre class="report-pre">${esc(raw)}</pre>`:`<div class="md">${sanitizeSvg(html)}</div>`;const hs=[...body.querySelectorAll('h1,h2,h3,h4,h5,h6')];toc.innerHTML=hs.map((h,i)=>{h.id=h.id||`doc-heading-${i}`;return `<a href="#${h.id}" onclick="document.getElementById('${h.id}')?.scrollIntoView()">${esc(h.textContent)}</a>`}).join('')||'<span class="q-meta">No headings</span>';document.getElementById('drawerFoot').textContent=`${raw?raw.length:0} chars · ${esc(c.kind||'CHORE')} · ${esc(c.status||'')}`;document.getElementById('drawerRawBtn').textContent=DRAWER_RAW?'Rendered view':'Raw Markdown';renderMermaidIn(body)}
 function priorityClass(p){return p==='P0'?'pill-p0':p==='P1'?'pill-p1':p==='P2'?'pill-p2':p==='P3'?'pill-p3':p==='DEEP'?'pill-deep':'pill-muted'}
 function priorityBadge(p){return `<span class="pill ${priorityClass(p)}">${esc(p)}</span>`}
 async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
@@ -405,6 +433,7 @@ function renderDetail(){
   if(el.lastMarkup===markup)return;
   el.lastMarkup=markup;el.innerHTML=markup;
   if(savedInput){const nextEl=document.getElementById(savedInput.id);if(nextEl){nextEl.value=savedInput.value;nextEl.focus({preventScroll:true});if(savedInput.start!==null&&savedInput.end!==null){try{nextEl.setSelectionRange(savedInput.start,savedInput.end)}catch{}}}}
+  renderMermaidIn(el);
 }
 function renderAll(){
   const d=document.getElementById('dndBtn');
