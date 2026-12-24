@@ -73,19 +73,35 @@ def test_deep_review_is_limited_to_needs_review() -> None:
     assert 'elif kind == "deep_review":' in server_source
 
 
-def test_fallback_review_defaults_and_prompt(tmp_path: Path) -> None:
+def test_fallback_review_defaults_and_prompts(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
     routes = (root / "config/defaults/routes.toml").read_text(encoding="utf-8")
-    prompt = (root / "config/defaults/prompts/review.md").read_text(encoding="utf-8")
+    code_review = root / "config/defaults/prompts/review.md"
+    review_guide = root / "config/defaults/prompts/review-guide.md"
+
+    assert code_review.is_file()
+    assert review_guide.is_file()
+
+    code_review_text = code_review.read_text(encoding="utf-8")
+    review_guide_text = review_guide.read_text(encoding="utf-8")
     fallback = routes.split("[fallback]", 1)[1]
     assert 'preset = "cheap"' in fallback
+
+    for heading in (
+        "## Exact diff boundary", "## Three-Pass Review", "## Actionable Finding Admission",
+        "## High-Risk Evidence Certificate", "## Actionable findings", "## Needs runtime verification",
+        "## Review coverage",
+    ):
+        assert heading in code_review_text
+
     for heading in (
         "## Quick Context", "## Review Boundary", "## Partition Tags", "## Visual Review Map",
         "## Behavioral Contract", "## Symbol-Level Focus", "## Risk-Ranked Reviewer Questions",
-        "## Verification / Evidence Map", "## Evidence Limits / Open Decisions", "## Mechanical Appendix",
+        "## Verification / Evidence Map", "## Evidence Limits", "## Mechanical Appendix",
     ):
-        assert heading in prompt
-    assert "Mermaid first" in prompt
+        assert heading in review_guide_text
+    assert "Mermaid first" in review_guide_text
+    assert "Mermaid first" not in code_review_text
 
 
 def test_export_markdown_and_jsonl(tmp_path: Path) -> None:
