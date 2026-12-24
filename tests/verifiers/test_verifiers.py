@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from hugin.models import CardStatus, TrustLevel
+from hugin.server import DASHBOARD_HTML
 from hugin.store import BoardStore, CasConflictError, SimulatedClock
 
 
@@ -45,6 +46,24 @@ def test_evidence_gate_rejects_nonzero_exit_and_accepts_zero(tmp_path: Path) -> 
         diff_stat="1 file",
     )
     assert res_ok.status == CardStatus.DONE
+
+
+def test_done_card_rejects_merge_and_clears_stale_checkout(tmp_path: Path) -> None:
+    store = BoardStore(tmp_path / "hugin.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-13", title="Done stale checkout", status=CardStatus.DONE)
+    store.set_active_workspace("HUG-13", checkout_path="/gone/ovnfs/HUG-13", provider="ovnfs")
+
+    with pytest.raises(ValueError, match="already done"):
+        store.begin_merge("HUG-13")
+
+    card = store.get_card("HUG-13")
+    assert card is not None
+    assert card.status == CardStatus.DONE
+
+
+def test_done_card_merge_buttons_are_not_rendered() -> None:
+    assert "const canMerge=c=>c.mergeable&&c.status==='needs_review';" in DASHBOARD_HTML
+    assert "c.status==='needs_review'||c.status==='done'" not in DASHBOARD_HTML
 
 
 def test_export_markdown_and_jsonl(tmp_path: Path) -> None:

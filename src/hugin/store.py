@@ -924,6 +924,15 @@ class BoardStore:
             )
             self._conn.commit()
 
+    def clear_active_workspace(self, card_id: str) -> None:
+        """Clear stale checkout metadata without changing card status."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE cards SET active_checkout_path = ?, active_provider = ?, updated_at = ? WHERE id = ?",
+                ("", "", self.clock.now(), card_id),
+            )
+            self._conn.commit()
+
     def set_output_path(self, card_id: str, output_path: str) -> None:
         """Attach a persisted report to a card without changing its state."""
         with self._lock:
@@ -1398,7 +1407,9 @@ class BoardStore:
         """Human asks to merge a reviewed card; its verify gates must not be failing."""
         with self._lock:
             card = self._require(card_id)
-            if card.status not in (CardStatus.NEEDS_REVIEW, CardStatus.DONE):
+            if card.status == CardStatus.DONE:
+                raise ValueError(f"card {card_id} is already done")
+            if card.status != CardStatus.NEEDS_REVIEW:
                 raise ValueError(f"card {card_id} is {card.status.value}; only reviewed cards can be merged")
             if card.evidence is not None and card.evidence.exit_code != 0:
                 raise ValueError(f"card {card_id} has failing verify gates (exit={card.evidence.exit_code})")
@@ -1428,6 +1439,11 @@ class BoardStore:
 
     def requeue_merge(self, card_id: str) -> Card:
         with self._lock:
+            card = self._require(card_id)
+            if card.status == CardStatus.DONE:
+                raise ValueError(f"card {card_id} is already done")
+            if card.status not in (CardStatus.NEEDS_REVIEW, CardStatus.RESOLVING_CONFLICT):
+                raise ValueError(f"card {card_id} is {card.status.value}; cannot requeue merge")
             return self._transition(card_id, CardStatus.MERGING, text="Conflicts resolved and gates passed; merging again.")
 
     def record_merge_failure(

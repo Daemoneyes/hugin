@@ -144,7 +144,8 @@ class WorkerRunner:
     def is_mergeable(self, card: Card) -> bool:
         """Whether the card holds changes in a checkout the Merge Queue can apply."""
         return (
-            card.isolation == "ovnfs_mergeable"
+            card.status == CardStatus.NEEDS_REVIEW
+            and card.isolation == "ovnfs_mergeable"
             and bool(card.active_checkout_path)
             and self.workspaces.ovnfs_for(card.active_provider) is not None
         )
@@ -154,6 +155,10 @@ class WorkerRunner:
         card = self.store.get_card(card_id)
         if card is None:
             raise ValueError(f"card {card_id} not found")
+        if card.status == CardStatus.DONE:
+            if card.active_checkout_path:
+                self.store.clear_active_workspace(card_id)
+            return self.store.get_card(card_id) or card
         if not self.is_mergeable(card):
             raise ValueError(f"card {card_id} has no ovnfs checkout to merge; use Done")
         card = self._stop_after(card_id, lambda: self.store.begin_merge(card_id))
@@ -167,7 +172,13 @@ class WorkerRunner:
         """Queue consumer: apply a Merging card, or start the next resolution turn of a failed one."""
         try:
             card = self.store.get_card(card_id)
-            if card is None or card.status not in MERGE_STATUSES:
+            if card is None:
+                return
+            if card.status == CardStatus.DONE:
+                if card.active_checkout_path:
+                    self.store.clear_active_workspace(card_id)
+                return
+            if card.status not in MERGE_STATUSES:
                 return
             ovnfs = self.workspaces.ovnfs_for(card.active_provider)
             if ovnfs is None:
