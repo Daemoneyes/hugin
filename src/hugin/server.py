@@ -22,6 +22,8 @@ from hugin.store import BoardStore
 SSE_SUBSCRIBER_QUEUE_SIZE = 64
 SSE_KEEPALIVE_SECONDS = 25.0
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LONG_BRIEF_CHARACTERS = 500
+LONG_BRIEF_LINES = 8
 
 DEFAULT_PROMPTS = [
     ("prompts/rca.md", "prompts/rca.md (RCA · Full workspace + AWS/k8s/Humio/OpsRamp)"),
@@ -120,21 +122,29 @@ DASHBOARD_HTML = r"""<!doctype html>
   .diff-stat{font-family:var(--mono);font-size:11px;color:var(--muted);white-space:pre;overflow:auto;max-height:96px;margin:6px 0 0}
   .report-pre,.md{background:var(--bg);border:1px solid var(--border);border-radius:6px;margin:8px 0 0;overflow-wrap:anywhere}
   .report-pre{padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap}
-  .md{padding:4px 14px}
+  .md{min-width:0;max-width:100%;padding:4px 14px;line-height:1.55;overflow-wrap:anywhere}
+  .md h1,.md h2,.md h3,.md h4,.md h5,.md h6{line-height:1.25;margin:10px 0 6px;color:var(--fg)}
   .md h1{font-size:17px}.md h2{font-size:15px}.md h3{font-size:14px}.md h4,.md h5,.md h6{font-size:13px}
-  .md code{font-family:var(--mono);font-size:12px;background:var(--surface-2);border-radius:4px;padding:1px 4px}
-  .md pre{background:var(--surface-2);border-radius:6px;padding:10px;overflow-x:auto;overflow-wrap:normal}
-  .md pre code{background:none;padding:0}
-  .md table{display:block;overflow-x:auto;border-collapse:collapse}
-  .md th,.md td{border:1px solid var(--border);padding:4px 8px;text-align:left;vertical-align:top}
+  .md p,.md ul,.md ol{margin:6px 0}
+  .md li{margin:2px 0}
+  .md code{font-family:var(--mono);font-size:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:4px;padding:1px 4px}
+  .md pre{max-width:100%;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:10px;overflow-x:auto;overflow-wrap:normal}
+  .md pre code{border:0;background:none;padding:0}
+  .md table{display:block;width:max-content;max-width:100%;overflow-x:auto;border-collapse:collapse;margin:8px 0}
+  .md th,.md td{border:1px solid var(--border);padding:5px 8px;text-align:left;vertical-align:top}
+  .md th{background:var(--surface-2)}
+  .md blockquote{margin:8px 0;padding:4px 10px;border-left:3px solid var(--border);color:var(--muted)}
   .md a{color:var(--accent)}
-  .md hr{border:0;border-top:1px solid var(--border)}
+  .md hr{border:0;border-top:1px solid var(--border);margin:10px 0}
+  .brief{min-width:0}
+  .brief-clamped{max-height:168px;overflow:hidden}
+  .brief-toggle{margin-top:6px;padding:0;color:var(--accent);border:0;background:none;font-size:12px;cursor:pointer}
   .timeline{display:flex;flex-direction:column;gap:7px}
   .tl-item{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:8px 11px}
   .tl-item.human{border-left:3px solid var(--ok)}
   .tl-item.ai{border-left:3px solid var(--accent)}
   .tl-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:3px}
-  .tl-text{white-space:pre-wrap;overflow-wrap:anywhere}
+  .tl-text{min-width:0;max-width:100%}
   .q-item.merging{border-left-color:var(--deep)}
   .q-item.resolving_conflict{border-left-color:var(--p1)}
   .merge-banner{border-left:3px solid var(--deep)}
@@ -168,6 +178,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <script>
 let STATE = null, SELECTED_ID = null, RESPAWN_OPEN_ID = null, BLOCK_OPEN_ID = null;
 const REPORT_UI = {};
+const BRIEF_OPEN = new Set();
 const INBOX_DRAFTS = {};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function showToast(m){if(!m)return;const e=document.getElementById('toast');e.textContent=m;e.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove('show'),2500)}
@@ -181,6 +192,7 @@ const reportKey=c=>`${c.last_output_path}|${c.updated_at}`;
 async function loadReport(id,key){const ui=reportUi(id);ui.loading=key;let report=null;try{const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok)report=await r.json()}catch{}ui.loading=null;ui.key=key;ui.report=report;renderDetail()}
 function toggleReport(id){const ui=reportUi(id);ui.open=!ui.open;if(!ui.report)ui.key=null;renderDetail()}
 function toggleRawReport(id){const ui=reportUi(id);ui.raw=!ui.raw;renderDetail()}
+function toggleBrief(id){BRIEF_OPEN.has(id)?BRIEF_OPEN.delete(id):BRIEF_OPEN.add(id);renderDetail()}
 function getDraft(c){if(!INBOX_DRAFTS[c.id])INBOX_DRAFTS[c.id]={preset:c.preset,inject_prompt:c.inject_prompt,isolation:c.isolation,comment:''};return INBOX_DRAFTS[c.id]}
 function updateDraft(id,f,v){const c=STATE.cards.find(x=>x.id===id);if(!c)return;getDraft(c)[f]=v;renderInbox()}
 async function approveCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/approve',{card_id:id,...getDraft(c)});delete INBOX_DRAFTS[id];SELECTED_ID=id}
@@ -281,13 +293,16 @@ function renderDetail(){
   const savedInput=(prevActive&&el.contains(prevActive)&&prevActive.id&&(prevActive.tagName==='INPUT'||prevActive.tagName==='TEXTAREA'))?{id:prevActive.id,value:prevActive.value,start:prevActive.selectionStart,end:prevActive.selectionEnd}:null;
   const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
   if(!c){el.lastMarkup=null;el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards.</div>';return}
-  const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div class="tl-text">${esc(t.text)}</div></div>`).join('');
+  const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div class="tl-text md">${t.text_html||`<p>${esc(t.text)}</p>`}</div></div>`).join('');
   const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong> <span style="white-space:pre-wrap">${esc(blockedWhy(c)||'None')}</span></div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="${c.feedback_request?'Answer the question to resume the worker...':'Enter new information to unblock and resume the original OMP session...'}" onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
   const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="Explain where the card is blocked (this will stop the background OMP worker)..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">Confirm Blocked</button></div></div>`:'';
   const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
   const canResume=(c.status==='needs_review'||c.status==='failed');
   const replyBar=canResume?`<div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="Send follow-up instruction and resume worker session..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">Send &amp; Resume</button></div>`:'';
-  const markup=`<div class="detail-head"><div class="detail-row1"><div><div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions">${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="timeline">${tl}</div>${replyBar}`;
+  const briefOpen=BRIEF_OPEN.has(c.id);
+  const briefClass=c.description_long&&!briefOpen?'brief md brief-clamped':'brief md';
+  const brief=c.description?`<div class="${briefClass}">${c.description_html||`<p>${esc(c.description)}</p>`}</div>${c.description_long?`<button class="brief-toggle" aria-expanded="${briefOpen}" onclick="toggleBrief('${esc(c.id)}')">${briefOpen?'Collapse brief ▴':'Show full brief ▾'}</button>`:''}`:'';
+  const markup=`<div class="detail-head"><div class="detail-row1"><div><div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div>${brief}</div><div class="detail-actions">${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${resultCard(c)}<div class="timeline">${tl}</div>${replyBar}`;
   // Live polling re-renders constantly: leaving unchanged markup alone keeps scroll and text selection.
   if(el.lastMarkup===markup)return;
   el.lastMarkup=markup;el.innerHTML=markup;
@@ -397,8 +412,16 @@ class HuginHTTPServer(ThreadingHTTPServer):
             tl = self.store.list_timeline(c.id)
             ov = self.store.get_overlap_for_card(c.id)
             mergeable = self.runner is not None and self.runner.is_mergeable(c)
+            card_data = c.to_dict(timeline=tl, overlap=ov)
+            card_data["description_html"] = render_markdown(c.description)
+            card_data["description_long"] = (
+                len(c.description) > LONG_BRIEF_CHARACTERS or c.description.count("\n") > LONG_BRIEF_LINES
+            )
+            card_data["timeline"] = [
+                {**entry.to_dict(), "text_html": render_markdown(entry.text)} for entry in tl
+            ]
             cards_out.append(
-                {**c.to_dict(timeline=tl, overlap=ov), "mergeable": mergeable, "result": result_view(c)}
+                {**card_data, "mergeable": mergeable, "result": result_view(c)}
             )
         preset_specs = load_presets(self.config_dir)
         return {

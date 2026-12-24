@@ -26,3 +26,15 @@ Feature: Result / Review card
   Scenario: A card without any worker result has no result card
     Given a card that has not run yet
     Then the card has no result
+
+  Scenario: Card brief and timeline Markdown are safe and structured
+    Given a card with a hostile Markdown brief and timeline
+    When the dashboard requests its state
+    Then the description has safe rendered Markdown
+    And the timeline entry has a table, code block and safe link
+    And no description or timeline HTML contains scripts or event handlers
+
+  Scenario: A long card brief has a collapsible full view
+    Given a card with a long Markdown brief
+    When the dashboard requests its state
+    Then the state marks the brief as collapseable
