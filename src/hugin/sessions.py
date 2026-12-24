@@ -28,6 +28,23 @@ from hugin.config import RuntimeSettings
 from hugin.models import Card
 
 TERN_CLI_TIMEOUT_SECONDS = 10.0
+TERN_INSPECT_CACHE_SECONDS = 10.0
+
+_tern_inspect_lock = threading.Lock()
+_tern_inspect_cached_at: float | None = None
+_tern_inspect_cached_state: dict[str, Any] | None = None
+
+
+def _reset_tern_inspect_cache() -> None:
+    """Clear the shared Tern snapshot; primarily used between isolated test runs."""
+    global _tern_inspect_cached_at, _tern_inspect_cached_state
+    with _tern_inspect_lock:
+        _tern_inspect_cached_at = None
+        _tern_inspect_cached_state = None
+
+
+def _invalidate_tern_inspect_cache() -> None:
+    _reset_tern_inspect_cache()
 
 
 class SessionBackend(ABC):
@@ -163,15 +180,26 @@ def _succeeded(proc: subprocess.CompletedProcess[str] | None) -> bool:
 
 
 def _inspect() -> dict[str, Any] | None:
-    """The daemon's sessions, panes and clients; None when Tern cannot be reached."""
-    proc = _tern("inspect", "--json")
-    if proc is None or proc.returncode != 0:
-        return None
-    try:
-        state: dict[str, Any] = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
-    return state
+    """The daemon's sessions, panes and clients; cached globally for 10 seconds."""
+    global _tern_inspect_cached_at, _tern_inspect_cached_state
+    now = time.monotonic()
+    with _tern_inspect_lock:
+        if (
+            _tern_inspect_cached_at is not None
+            and now - _tern_inspect_cached_at < TERN_INSPECT_CACHE_SECONDS
+        ):
+            return _tern_inspect_cached_state
+
+        proc = _tern("inspect", "--json")
+        state: dict[str, Any] | None = None
+        if proc is not None and proc.returncode == 0:
+            try:
+                state = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                state = None
+        _tern_inspect_cached_at = time.monotonic()
+        _tern_inspect_cached_state = state
+        return state
 
 
 def _list_blocks() -> list[_Block] | None:
@@ -244,6 +272,7 @@ class TernSessionBackend(SessionBackend):
             detail = (proc.stderr or proc.stdout).strip() if proc is not None else "tern CLI unavailable"
             raise RuntimeError(f"tern could not open a session: {detail}")
         block_id = int(json.loads(proc.stdout)["block"])
+        _invalidate_tern_inspect_cache()
         with self._lock:
             self._blocks[card_id] = block_id
         return block_id
@@ -347,6 +376,7 @@ class TernSessionBackend(SessionBackend):
         # The human may have moved the worker's block out of its session or window.
         if any(b.id == tracked and b.session != name for b in blocks):
             stopped = _tern_in_any_window("close", str(tracked)) or stopped
+        _invalidate_tern_inspect_cache()
         return stopped
 
 

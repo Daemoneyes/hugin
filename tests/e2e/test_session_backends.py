@@ -13,7 +13,16 @@ from hugin.config import RuntimeSettings, load_presets
 from hugin.models import CardStatus
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
+from hugin.sessions import _inspect, _reset_tern_inspect_cache
 from hugin.store import BoardStore, SimulatedClock
+
+
+def test_tern_inspection_is_shared_and_cached_for_ten_seconds(doubles: Any) -> None:
+    _reset_tern_inspect_cache()
+    assert _inspect() is not None
+    assert _inspect() is not None
+    inspect_calls = [call for call in doubles.tern.calls() if call[:1] == ["inspect"]]
+    assert len(inspect_calls) == 1
 
 
 def test_e2e_live_omp_card_runs_in_tern_and_dashboard_takeover_focuses_it(tmp_path: Path, doubles: Any) -> None:

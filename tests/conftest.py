@@ -144,6 +144,15 @@ else:
 '''
 
 
+@pytest.fixture(autouse=True)
+def reset_tern_inspect_cache() -> Iterator[None]:
+    from hugin.sessions import _reset_tern_inspect_cache
+
+    _reset_tern_inspect_cache()
+    yield
+    _reset_tern_inspect_cache()
+
+
 class FakeTern:
     """Controls the fake CLI's state the way a human and the daemon would."""
 
@@ -171,6 +180,9 @@ class FakeTern:
         state = self._read()
         state["down"] = True
         self._write(state)
+        from hugin.sessions import _reset_tern_inspect_cache
+
+        _reset_tern_inspect_cache()
 
     def session(self, name: str) -> dict[str, Any] | None:
         found: dict[str, Any] | None = self._read()["sessions"].get(name)
@@ -180,16 +192,25 @@ class FakeTern:
         state = self._read()
         del state["sessions"][name]
         self._write(state)
+        from hugin.sessions import _reset_tern_inspect_cache
+
+        _reset_tern_inspect_cache()
 
     def move_to_window(self, name: str, window: str) -> None:
         state = self._read()
         state["sessions"][name]["window"] = window
         self._write(state)
+        from hugin.sessions import _reset_tern_inspect_cache
+
+        _reset_tern_inspect_cache()
 
     def exit_process(self, name: str, status: int) -> None:
         state = self._read()
         state["sessions"][name]["exited"] = status
         self._write(state)
+        from hugin.sessions import _reset_tern_inspect_cache
+
+        _reset_tern_inspect_cache()
 
     def finish_turn(self, name: str, *, text: str = "", stop_reason: str = "stop", error: str = "") -> None:
         """Do what the harness's turn-report hook does when a turn ends."""
