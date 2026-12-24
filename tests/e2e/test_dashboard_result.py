@@ -16,17 +16,22 @@ NODE_TIMEOUT_SECONDS = 20
 # Just enough DOM for the dashboard script: elements are plain bags of properties.
 _HARNESS = """
 const elements = {};
-const element = () => ({innerHTML: '', classList: {add() {}, remove() {}}, contains: () => false, dataset: {}});
-globalThis.document = {getElementById: id => elements[id] ??= element(), activeElement: null, documentElement: element()};
+const element = () => ({innerHTML: '', textContent: '', style: {}, className: '', classList: {add() {}, remove() {}}, contains: () => false, dataset: {}, setAttribute() {}, querySelectorAll: () => [], focus() {}});
+for (const id of ['detailPane','inboxSection','queuePane','dndBtn','sseLabel','themeBtn','toast','docDrawer','drawerBg','drawerTitle','drawerToc','drawerBody','drawerFoot','drawerRawBtn']) elements[id] = element();
+const eventTarget = {addEventListener() {}, removeEventListener() {}};
+globalThis.document = {getElementById: id => elements[id] ??= element(), activeElement: null, documentElement: element(), addEventListener() {}, querySelectorAll: () => []};
+globalThis.window = {setInterval: () => 0, __t: 0};
+globalThis.localStorage = {getItem: () => null, setItem() {}};
 globalThis.EventSource = class { addEventListener() {} };
 globalThis.setInterval = () => 0;
 const INPUT = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 globalThis.fetch = async url => ({ok: true, json: async () => url === '/api/state' ? INPUT.state : INPUT.report});
-const settle = () => new Promise(resolve => setImmediate(resolve));
+const settle = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
 """
 
 _SCENARIO = """
 (async () => {
+  await refreshState();
   await settle();
   const detail = () => elements.detailPane.innerHTML;
   const collapsed = detail();
@@ -73,9 +78,10 @@ def test_e2e_report_is_shown_once_collapsed_expanded_and_raw(tmp_path: Path) -> 
         input=json.dumps({"state": state, "report": report}),
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         timeout=NODE_TIMEOUT_SECONDS,
     )
+    assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
 
     for gate in ("SUMMARY-LINE", "exit 0", "abc1234", "pytest -q", "1 file changed"):
@@ -92,6 +98,7 @@ def test_e2e_report_is_shown_once_collapsed_expanded_and_raw(tmp_path: Path) -> 
 
 _SCENARIO_MARKDOWN = """
 (async () => {
+  await refreshState();
   await settle();
   const detail = () => elements.detailPane.innerHTML;
   const collapsed = detail();
@@ -136,9 +143,10 @@ def test_e2e_detail_renders_safe_markdown_and_collapses_long_brief(tmp_path: Pat
         input=json.dumps({"state": state, "report": {"ok": True, "content": "", "html": ""}}),
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         timeout=NODE_TIMEOUT_SECONDS,
     )
+    assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
 
     assert 'brief-clamped' in out["collapsed"]
