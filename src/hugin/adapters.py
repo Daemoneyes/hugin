@@ -12,6 +12,7 @@ from pathlib import Path
 
 from hugin.config import PresetSpec, RuntimeSettings, load_presets, load_settings
 from hugin.models import CARD_ID_ENV, AttemptHandoff, Card, TrustLevel
+from hugin.report import summary_line
 from hugin.store import BoardStore
 
 GIT_PROBE_TIMEOUT_SECONDS = 5.0
@@ -204,9 +205,8 @@ class OmpAdapter(InteractiveHarnessAdapter):
         self, *, cwd: str, exit_code: int, stdout: str, stderr: str, test_cmd: str = "omp (interactive session)"
     ) -> WorkerRunResult:
         non_empty = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
-        content_lines = [ln for ln in non_empty if not ln.startswith("#") and ln not in ("---", "***", "```")]
         preview_limit = self._settings.summary_preview_chars
-        first_line = content_lines[0] if content_lines else (non_empty[0] if non_empty else "")
+        first_line = summary_line(stdout) or (non_empty[0] if non_empty else "")
         summary = first_line[:preview_limit] if first_line else f"omp exited {exit_code}"
         stderr_lines = stderr.strip().splitlines()
         return WorkerRunResult(
