@@ -7,9 +7,19 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 
-from hugin.adapters import HarnessAdapter, build_attempt_handoff
+from hugin.adapters import HarnessAdapter, WorkerRunResult, build_attempt_handoff
 from hugin.config import RuntimeSettings, load_prompt_text, load_settings
-from hugin.models import AttemptHandoff, Card, CardStatus, TrustLevel
+from hugin.merge import ConflictHandoff, MergeQueue, escalation_question, next_preset, resolution_prompt
+from hugin.models import (
+    MERGE_RESOLVE_ATTEMPTS,
+    MERGE_STATUSES,
+    WORKER_STATUSES,
+    AttemptHandoff,
+    Card,
+    CardStatus,
+    MergeConflict,
+    TrustLevel,
+)
 from hugin.sessions import SessionBackend, default_backends, shell_command
 from hugin.store import BoardStore
 from hugin.workspaces import OvnfsManager, WorkspaceManager
@@ -48,6 +58,7 @@ class WorkerRunner:
         self._lock = threading.Lock()
         # One thread and cancel flag per run; setting the flag voids the run at any stage.
         self._active_runs: dict[str, tuple[threading.Thread, threading.Event]] = {}
+        self._merges = MergeQueue(self._process_merge)
 
     def _notify(self, toast: str | None) -> None:
         if self.on_update is not None:
@@ -77,6 +88,8 @@ class WorkerRunner:
         cwd: Path,
         resume_note: str = "",
     ) -> str:
+        if card.status == CardStatus.RESOLVING_CONFLICT:
+            return self._conflict_prompt(card, checkout=cwd, decision=resume_note)
         if resume_note.strip():
             return f"# Human Unblock Input ({card.id})\n{resume_note.strip()}"
         parts: list[str] = []
@@ -106,6 +119,128 @@ class WorkerRunner:
         if handoff is not None:
             parts.append(handoff.render_prompt())
         return "\n\n".join(parts)
+
+    def _conflict_prompt(self, card: Card, *, checkout: Path, decision: str) -> str:
+        base_dir = self._card_base_dir(card)
+        prompt = resolution_prompt(card, checkout=checkout, base_dir=base_dir, decision=decision)
+        if card.merge_attempt < MERGE_RESOLVE_ATTEMPTS:
+            return prompt
+        runs = self.store.list_worker_runs(card.id)
+        brief = ConflictHandoff(
+            card=card,
+            others=self._other_cards(card),
+            old_preset=str(runs[-1]["preset"]) if runs else card.preset,
+            logs_dir=self.logs_dir,
+        )
+        return f"{prompt}\n\n{brief.render_prompt()}"
+
+    def _other_cards(self, card: Card) -> list[Card]:
+        """Cards whose merges put the conflicting content into the main folder."""
+        ids = self.store.merged_by(
+            str(self._card_base_dir(card).resolve()), [c.path for c in card.merge_conflicts]
+        )
+        return [other for cid in ids if cid != card.id and (other := self.store.get_card(cid)) is not None]
+
+    def is_mergeable(self, card: Card) -> bool:
+        """Whether the card holds changes in a checkout the Merge Queue can apply."""
+        return (
+            card.isolation == "ovnfs_mergeable"
+            and bool(card.active_checkout_path)
+            and self.workspaces.ovnfs_for(card.active_provider) is not None
+        )
+
+    def merge_card(self, card_id: str) -> Card:
+        """Human "Merge & Done": queue the card's changes for its main folder."""
+        card = self.store.get_card(card_id)
+        if card is None:
+            raise ValueError(f"card {card_id} not found")
+        if not self.is_mergeable(card):
+            raise ValueError(f"card {card_id} has no ovnfs checkout to merge; use Done")
+        card = self._stop_after(card_id, lambda: self.store.begin_merge(card_id))
+        self._enqueue_merge(card)
+        return card
+
+    def _enqueue_merge(self, card: Card) -> None:
+        self._merges.put(str(self._card_base_dir(card).resolve()), card.id)
+
+    def _process_merge(self, card_id: str) -> None:
+        """Queue consumer: apply a Merging card, or start the next resolution turn of a failed one."""
+        try:
+            card = self.store.get_card(card_id)
+            if card is None or card.status not in MERGE_STATUSES:
+                return
+            ovnfs = self.workspaces.ovnfs_for(card.active_provider)
+            if ovnfs is None:
+                self.store.abort_merge(card_id, f"provider {card.active_provider!r} cannot merge")
+            elif card.status == CardStatus.MERGING:
+                self._apply_merge(card, ovnfs)
+            else:
+                self._resolve_conflict(card, ovnfs)
+        except Exception as exc:
+            self.store.abort_merge(card_id, str(exc))
+            self._notify(f"{card_id} merge error: {exc}")
+
+    def _apply_merge(self, card: Card, ovnfs: OvnfsManager) -> None:
+        base_dir = self._card_base_dir(card)
+        result = ovnfs.apply_checkout(card.id, base_dir)
+        if result.ok:
+            done = self.store.complete_merge(card.id, base_dir=str(base_dir.resolve()), paths=result.applied)
+            if done.status == CardStatus.DONE:
+                ovnfs.remove_checkout(card.id, base_dir)
+                self.store.set_active_workspace(card.id, checkout_path="", provider="")
+                self._notify(f"{card.id} merged and Done")
+        elif result.conflicts:
+            self._resolve_conflict(card, ovnfs, refused=result.conflicts)
+        else:
+            # The tool failed, not the merge: no resolution attempt is spent on it.
+            self.store.abort_merge(card.id, f"ovnfs apply failed: {result.detail}")
+            self._notify(f"{card.id} merge failed; see its timeline")
+
+    def _resolve_conflict(
+        self, card: Card, ovnfs: OvnfsManager, *, refused: Sequence[MergeConflict] = ()
+    ) -> None:
+        """Pull into the card's own checkout, then wake its worker or, out of attempts, ask the human."""
+        base_dir = self._card_base_dir(card)
+        pulled = ovnfs.pull_checkout(card.id, base_dir)
+        if not pulled.ok and not pulled.conflicts:
+            self.store.abort_merge(card.id, f"ovnfs pull failed: {pulled.detail}")
+            return
+        current = self.store.get_card(card.id)
+        if current is None or current.status not in MERGE_STATUSES:
+            return
+        conflicts = [*refused, *pulled.conflicts]
+        if refused or {c.path for c in conflicts} - {c.path for c in current.merge_conflicts}:
+            reason = "Merge conflict with the main folder" if refused else current.last_stderr_tail
+            self.store.record_merge_failure(card.id, reason, conflicts)
+            current = self.store.get_card(card.id) or current
+        attempt = current.merge_attempt + 1
+        if attempt > MERGE_RESOLVE_ATTEMPTS:
+            self.store.request_feedback(card.id, escalation_question(current, self._other_cards(current)))
+            self._notify(f"{card.id} needs your decision")
+            return
+        preset = current.preset
+        if attempt > 1:
+            preset = next_preset(preset, self.settings.preset_escalation)
+        if self.store.begin_resolution(card.id, attempt=attempt, preset=preset) is not None:
+            self._notify(f"{card.id} resolving a merge conflict (attempt {attempt})")
+            self.dispatch(card.id, resume=True)
+
+    def _judge_resolution(self, card: Card, res: WorkerRunResult, unresolved: list[str]) -> bool:
+        """Gate a finished resolution turn: a clean exit plus passing evidence submitted during it."""
+        evidence = card.evidence
+        if res.exit_code == 0 and evidence is not None and evidence.exit_code == 0:
+            self.store.requeue_merge(card.id)
+            return True
+        if res.exit_code != 0:
+            reason = f"Resolution worker exited {res.exit_code}: {res.stderr_tail or res.summary}"
+        elif evidence is not None:
+            reason = f"Verify gates failed (exit={evidence.exit_code}): {evidence.summary}"
+        else:
+            reason = "Resolution turn ended without passing gate evidence."
+        if unresolved:
+            reason += f"\nStill conflicting: {', '.join(unresolved)}"
+        self.store.record_merge_failure(card.id, reason)
+        return False
 
     def stop_worker(self, card_id: str) -> bool:
         """Cancel the card's in-flight run and end its worker session."""
@@ -140,7 +275,7 @@ class WorkerRunner:
         resume: bool = False,
         resume_note: str = "",
     ) -> bool:
-        """Start a worker thread for a Running card; returns False when nothing was started."""
+        """Start a worker thread for a card awaiting a turn; returns False when nothing was started."""
         with self._lock:
             existing = self._active_runs.get(card_id)
             # A cancelled run that is still winding down never blocks its replacement.
@@ -148,7 +283,7 @@ class WorkerRunner:
                 return False
             # Read under the lock: a hold applied after the caller last looked must win.
             card = self.store.get_card(card_id)
-            if card is None or card.status != CardStatus.RUNNING:
+            if card is None or card.status not in WORKER_STATUSES:
                 return False
             cancel = threading.Event()
             t = threading.Thread(
@@ -177,12 +312,22 @@ class WorkerRunner:
         resume_note: str,
     ) -> None:
         attempt_id: str | None = None
+        # Set when the turn leaves a merge for the queue to continue.
+        follow_up: Card | None = None
+        resolving = False
         try:
             card = self.store.get_card(card_id)
             if card is None or cancel.is_set():
                 return
             base_dir = self._card_base_dir(card)
-            if self.adapter.name == "mock":
+            resolving = card.status == CardStatus.RESOLVING_CONFLICT
+            if resolving:
+                # Conflicts were pulled into this checkout: never replace or fall back from it.
+                if not Path(card.active_checkout_path).is_dir():
+                    raise RuntimeError(f"checkout {card.active_checkout_path!r} is gone")
+                cwd, provider, fallback_note = Path(card.active_checkout_path), card.active_provider, ""
+                resume = True
+            elif self.adapter.name == "mock":
                 cwd = base_dir
                 provider = "mock"
                 fallback_note = ""
@@ -239,6 +384,8 @@ class WorkerRunner:
                 on_pid=partial(self.store.update_worker_run_pid, attempt_id),
             )
             out_path, err_path = self._persist_logs(card_id, attempt_id, res.full_stdout, res.full_stderr)
+            ovnfs = self.workspaces.ovnfs_for(provider) if resolving else None
+            unresolved = ovnfs.list_conflict_files(cwd) if ovnfs else []
 
             # Checked and applied atomically so a late result never overwrites a stop or a human hold.
             with self._lock:
@@ -252,7 +399,14 @@ class WorkerRunner:
                     )
                     return
                 current = self.store.get_card(card_id) or card
-                if current.status != CardStatus.RUNNING and not current.awaiting_decision:
+                if current.status == CardStatus.RESOLVING_CONFLICT:
+                    self.store.set_output_path(card_id, out_path)
+                    follow_up = current
+                    if self._judge_resolution(current, res, unresolved):
+                        outcome, toast = "resolved", f"{card_id} conflict resolved; merging"
+                    else:
+                        outcome, toast = "resolution_failed", f"{card_id} conflict resolution failed"
+                elif current.status != CardStatus.RUNNING and not current.awaiting_decision:
                     # Settled during the turn (e.g. MCP evidence): that verdict stands.
                     self.store.set_output_path(card_id, out_path)
                     outcome = current.status.value
@@ -293,7 +447,12 @@ class WorkerRunner:
             with self._lock:
                 held = cancel.is_set()
                 if not held:
-                    self.store.record_attempt_failure(card_id, exit_code=1, stderr_tail=str(exc), mark_failed=True)
+                    failed = self.store.get_card(card_id)
+                    if resolving and failed is not None and failed.status == CardStatus.RESOLVING_CONFLICT:
+                        self.store.record_merge_failure(card_id, f"Resolution worker error: {exc}")
+                        follow_up = failed
+                    else:
+                        self.store.record_attempt_failure(card_id, exit_code=1, stderr_tail=str(exc), mark_failed=True)
                 if attempt_id is not None:
                     self.store.finish_worker_run(attempt_id, exit_code=1, outcome="stopped" if held else "error")
             if not held:
@@ -303,6 +462,9 @@ class WorkerRunner:
                 run = self._active_runs.get(card_id)
                 if run is not None and run[0] is threading.current_thread():
                     del self._active_runs[card_id]
+            # Queued only now, so the next turn is not refused as a duplicate of this one.
+            if follow_up is not None:
+                self._enqueue_merge(follow_up)
 
     def cleanup_ephemeral_if_needed(self, card: Card) -> None:
         """Remove ephemeral virtual workspace ONLY after the human marks the card Done or Rejected."""
@@ -352,11 +514,12 @@ class WorkerRunner:
                 raise ValueError(f"card {card_id} not found")
             run = self._active_runs.get(card_id)
             watched = run is not None and run[0].is_alive() and not run[1].is_set()
-            # A Running card also needs its watcher, or the scheduler would start a second worker.
-            joined = live and (card.status != CardStatus.RUNNING or watched)
+            # A card mid-turn also needs its watcher, or a second worker could be started.
+            joined = live and (card.status not in WORKER_STATUSES or watched)
             # A Blocked card without a reason is still auto-unlocked by its dependency.
             unreasoned = card.status == CardStatus.BLOCKED and not card.blocked_reason
-            if unreasoned or (card.status == CardStatus.RUNNING and not joined):
+            unheld = card.status in (*WORKER_STATUSES, CardStatus.MERGING)
+            if unreasoned or (unheld and not joined):
                 card = self.store.block_card(card_id, reason=TAKEOVER_BLOCK_REASON)
             if not joined:
                 self._cancel_run_locked(card_id)

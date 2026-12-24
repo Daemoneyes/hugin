@@ -27,6 +27,7 @@ class RuntimeSettings:
     session_backend: str = "auto"
     session_poll_seconds: float = 1.0
     tern_unreachable_grace_seconds: float = 30.0
+    preset_escalation: list[str] = field(default_factory=lambda: ["cheap", "standard", "deep"])
 
     def __post_init__(self) -> None:
         if self.session_backend not in SESSION_BACKEND_CHOICES:
@@ -125,6 +126,7 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
         tern_unreachable_grace_seconds=float(
             raw.get("tern_unreachable_grace_seconds", defaults.tern_unreachable_grace_seconds)
         ),
+        preset_escalation=[str(x) for x in raw.get("preset_escalation", defaults.preset_escalation)],
     )
 
 

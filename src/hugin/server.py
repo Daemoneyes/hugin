@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from hugin.adapters import build_attempt_handoff
 from hugin.config import RuntimeSettings, load_presets, load_settings
-from hugin.models import CardStatus, Priority, TrustLevel
+from hugin.models import MERGE_RESOLVE_ATTEMPTS, CardStatus, Priority, TrustLevel
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore
 
@@ -118,6 +118,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   .tl-item.human{border-left:3px solid var(--ok)}
   .tl-item.ai{border-left:3px solid var(--accent)}
   .tl-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:3px}
+  .tl-item>div:last-child{white-space:pre-wrap;overflow-wrap:anywhere}
+  .q-item.merging{border-left-color:var(--deep)}
+  .q-item.resolving_conflict{border-left-color:var(--p1)}
+  .merge-banner{border-left:3px solid var(--deep)}
+  .merge-banner.resolving_conflict{border-left-color:var(--p1)}
+  .merge-banner ul{margin:6px 0 0;padding-left:18px;font-family:var(--mono);font-size:12px}
   .reply-bar{display:flex;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
   .toast{position:fixed;bottom:14px;right:14px;background:var(--surface-2);border:1px solid var(--accent);padding:8px 12px;border-radius:7px;font-size:12px;opacity:0;pointer-events:none;transition:opacity .18s}
   .toast.show{opacity:1}
@@ -159,7 +165,7 @@ function updateDraft(id,f,v){const c=STATE.cards.find(x=>x.id===id);if(!c)return
 async function approveCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/approve',{card_id:id,...getDraft(c)});delete INBOX_DRAFTS[id];SELECTED_ID=id}
 async function rejectCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/reject',{card_id:id,comment:getDraft(c).comment});delete INBOX_DRAFTS[id]}
 async function sendComment(id){const i=document.getElementById('commentInput');if(!i||!i.value.trim())return;const t=i.value.trim();i.value='';await api('/api/comment',{card_id:id,text:t})}
-async function doAction(kind,id,extra){await api('/api/action',{kind,card_id:id,...(extra||{})})}
+async function doAction(kind,id,extra){const r=await api('/api/action',{kind,card_id:id,...(extra||{})});if(!r.ok)showToast(r.message)}
 async function submitRespawn(id){const preset=document.getElementById('respawnPreset')?.value;const reset_ovnfs=!!document.getElementById('respawnReset')?.checked;const note=document.getElementById('respawnNote')?.value||'';RESPAWN_OPEN_ID=null;await doAction('respawn',id,{preset,reset_ovnfs,note})}
 async function submitBlock(id){const reason=document.getElementById('blockReason')?.value||'Blocked by human';BLOCK_OPEN_ID=null;await doAction('block',id,{reason})}
 async function submitUnblock(id){const note=document.getElementById('unblockNote')?.value||'Continue';await doAction('unblock',id,{note})}
@@ -183,22 +189,48 @@ function renderInbox(){
     return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div>${priorityBadge(c.priority)} <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">Isolation <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="Comment (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">Approve and dispatch</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">Reject</button></div></div>`;
   }).join('')+`</div>`;
 }
+const MERGE_PHASES={merging:['pill-deep','⇪ merging'],resolving_conflict:['pill-p1','⚔ resolving conflict']};
+const canMerge=c=>c.mergeable&&(c.status==='needs_review'||c.status==='done');
+const blockedWhy=c=>c.blocked_reason||(c.depends_on?`Waiting for ${c.depends_on} to be Done`:'');
+function statusPill(c){
+  const phase=MERGE_PHASES[c.status];
+  if(!phase)return `<span class="pill pill-muted">${esc(c.status)}</span>`;
+  const attempt=c.status==='resolving_conflict'?` ${c.merge.attempt}/${STATE.merge_attempts}`:'';
+  return `<span class="pill ${phase[0]}">${phase[1]}${attempt}</span>`;
+}
+function overlapBadge(c){
+  const o=c.overlap;if(!o)return '';
+  const detail=o.paths.join(', ')+(o.resolved?` (${o.resolved})`:'');
+  return `<span class="pill ${o.resolved?'pill-muted':'pill-p1'}" title="${esc(detail)}">⚡ overlaps ${esc(o.other_card)}</span>`;
+}
+function mergeBanner(c){
+  if(!MERGE_PHASES[c.status])return '';
+  const files=c.merge.conflicts.map(p=>`<li>${esc(p)}</li>`).join('');
+  const text=c.status==='merging'?'In the merge queue for this folder. Nothing to do.':`The worker is resolving a merge conflict in its own checkout (attempt ${c.merge.attempt} of ${STATE.merge_attempts}). The main folder is untouched; you are only asked if this cannot be settled automatically.`;
+  return `<div class="card-box merge-banner ${c.status}">${statusPill(c)}<div style="margin-top:4px">${text}</div>${files?`<ul>${files}</ul>`:''}</div>`;
+}
+function doneButtons(c){
+  const id=esc(c.id),skipsMerge=canMerge(c)||MERGE_PHASES[c.status];
+  const merge=canMerge(c)?`<button class="btn btn-ok" onclick="doAction('merge_done','${id}')">✓ Merge &amp; Done</button>`:'';
+  return merge+(skipsMerge?`<button class="btn" title="Mark Done and leave the checkout unmerged" onclick="doAction('force_done','${id}')">Done without merging</button>`:`<button class="btn btn-ok" onclick="doAction('force_done','${id}')">✓ Done</button>`);
+}
 function renderQueueGroup(title, items){
   if(!items.length)return '';
   return `<div class="q-group-title"><span>${esc(title)}</span><span>${items.length}</span></div>`+items.map(c=>{
-    const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('force_done','${esc(c.id)}')">✓ Done</button>`:'';
-    const blkHint=c.status==='blocked'&&c.blocked_reason?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(c.blocked_reason)}</div>`:'';
-    return `<div class="q-item ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta"><span class="pill pill-muted">${esc(c.status)}</span>${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
+    const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('${canMerge(c)?'merge_done':'force_done'}','${esc(c.id)}')">✓ ${canMerge(c)?'Merge &amp; Done':'Done'}</button>`:'';
+    const blkHint=c.status==='blocked'&&blockedWhy(c)?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(blockedWhy(c))}</div>`:'';
+    return `<div class="q-item ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${MERGE_PHASES[c.status]?c.status:''} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta">${statusPill(c)}${overlapBadge(c)}${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
   }).join('');
 }
 function renderQueue(){
   const el=document.getElementById('queuePane');
   const roots=STATE.cards.filter(c=>!c.parent_id);
   const review=roots.filter(c=>c.status==='needs_review');
+  const merging=roots.filter(c=>MERGE_PHASES[c.status]);
   const active=roots.filter(c=>c.status==='running'||c.status==='failed');
   const blocked=roots.filter(c=>c.status==='blocked');
   const done=roots.filter(c=>c.status==='done');
-  el.innerHTML=renderQueueGroup('Needs Review',review)+renderQueueGroup('Running / Failed',active)+renderQueueGroup('Blocked (OMP paused)',blocked)+renderQueueGroup('Done',done);
+  el.innerHTML=renderQueueGroup('Needs Review',review)+renderQueueGroup('Merge Queue',merging)+renderQueueGroup('Running / Failed',active)+renderQueueGroup('Blocked (OMP paused)',blocked)+renderQueueGroup('Done',done);
 }
 function renderDetail(){
   const el=document.getElementById('detailPane');
@@ -208,12 +240,12 @@ function renderDetail(){
   if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards.</div>';return}
   const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div>${esc(t.text)}</div></div>`).join('');
   const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Full output / report</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'Refresh report':'Load full report'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
-  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong>${esc(c.blocked_reason||'None')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="Enter new information to unblock and resume the original OMP session..." onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
+  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong> <span style="white-space:pre-wrap">${esc(blockedWhy(c)||'None')}</span></div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="${c.feedback_request?'Answer the question to resume the worker...':'Enter new information to unblock and resume the original OMP session...'}" onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
   const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="Explain where the card is blocked (this will stop the background OMP worker)..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">Confirm Blocked</button></div></div>`:'';
   const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
   const canResume=(c.status==='needs_review'||c.status==='failed');
   const replyBar=canResume?`<div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="Send follow-up instruction and resume worker session..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">Send &amp; Resume</button></div>`:'';
-  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div>${replyBar}`;
+  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span></div><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions">${doneButtons(c)}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${reportBox}<div class="timeline">${tl}</div>${replyBar}`;
   if(savedInput){const nextEl=document.getElementById(savedInput.id);if(nextEl){nextEl.value=savedInput.value;nextEl.focus();if(savedInput.start!==null&&savedInput.end!==null){try{nextEl.setSelectionRange(savedInput.start,savedInput.end)}catch{}}}}
 }
 function renderAll(){
@@ -319,7 +351,8 @@ class HuginHTTPServer(ThreadingHTTPServer):
         for c in self.store.list_cards(include_archived=False):
             tl = self.store.list_timeline(c.id)
             ov = self.store.get_overlap_for_card(c.id)
-            cards_out.append(c.to_dict(timeline=tl, overlap=ov))
+            mergeable = self.runner is not None and self.runner.is_mergeable(c)
+            cards_out.append({**c.to_dict(timeline=tl, overlap=ov), "mergeable": mergeable})
         preset_specs = load_presets(self.config_dir)
         return {
             "dnd_mode": self.dnd_mode,
@@ -329,6 +362,7 @@ class HuginHTTPServer(ThreadingHTTPServer):
             "prompts": DEFAULT_PROMPTS,
             "isolations": DEFAULT_ISOLATIONS,
             "projects": [project.to_dict() for project in self.store.list_projects()],
+            "merge_attempts": MERGE_RESOLVE_ATTEMPTS,
         }
 
 
@@ -480,6 +514,11 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                     else:
                         store.force_done(cid, note=str(body.get("note", "")))
                     self.server.broadcast("state", {"toast": f"{cid} Done"})
+                elif kind == "merge_done":
+                    if self.server.runner is None:
+                        raise ValueError("merging needs a worker runner")
+                    self.server.runner.merge_card(cid)
+                    self.server.broadcast("state", {"toast": f"{cid} queued for merge"})
                 elif kind == "block":
                     reason = str(body.get("reason", "Blocked by human"))
                     if self.server.runner is not None:

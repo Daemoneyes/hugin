@@ -7,10 +7,11 @@ import json
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from hugin.config import WorkspaceProviderSpec, WorkspacesConfig, load_workspaces_config
+from hugin.models import MergeConflict
 
 WORKSPACE_HASH_LEN = 6
 PROVIDER_CMD_TIMEOUT_SECONDS = 30.0
@@ -22,6 +23,16 @@ class ResolvedWorkspace:
     path: Path
     provider: str
     fallback_note: str = ""
+
+
+@dataclass(slots=True)
+class MergeResult:
+    """Outcome of `ovnfs apply` or `ovnfs pull`; not ok and without conflicts means the tool failed."""
+
+    ok: bool
+    applied: list[str] = field(default_factory=list)
+    conflicts: list[MergeConflict] = field(default_factory=list)
+    detail: str = ""
 
 
 class OvnfsManager:
@@ -103,6 +114,50 @@ class OvnfsManager:
         )
         return proc.stdout.strip() if proc.returncode == 0 else ""
 
+    def apply_checkout(self, card_id: str, base_dir: Path | None = None) -> MergeResult:
+        """Merge the card checkout into its folder; all or nothing, so the folder never gets markers."""
+        return self._merge_card_checkout("apply", card_id, base_dir, "--atomic")
+
+    def pull_checkout(self, card_id: str, base_dir: Path | None = None) -> MergeResult:
+        """Merge the folder's newer files into the card checkout; conflicts are left there to resolve."""
+        return self._merge_card_checkout("pull", card_id, base_dir)
+
+    def list_conflict_files(self, path: Path) -> list[str]:
+        """Paths of the checkout at `path` that still conflict with its folder."""
+        return [c.path for c in self._run_merge(["pull", path.name, "--dry-run"]).conflicts]
+
+    def _merge_card_checkout(self, verb: str, card_id: str, base_dir: Path | None, *flags: str) -> MergeResult:
+        path = self.find_checkout_path(card_id, base_dir)
+        if path is None:
+            return MergeResult(ok=False, detail=f"no ovnfs checkout found for {card_id}")
+        return self._run_merge([verb, path.name, *flags])
+
+    def _run_merge(self, args: list[str]) -> MergeResult:
+        try:
+            proc = subprocess.run(
+                [self.binary, *args, "--json"],
+                text=True,
+                capture_output=True,
+                timeout=PROVIDER_CMD_TIMEOUT_SECONDS,
+                check=False,
+            )
+            data = json.loads(proc.stdout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return MergeResult(ok=False, detail=str(exc))
+        except json.JSONDecodeError:
+            return MergeResult(ok=False, detail=(proc.stderr or proc.stdout).strip())
+        conflicts = [
+            MergeConflict(path=str(c["path"]), reason=str(c.get("reason", "")), markers=bool(c.get("markers")))
+            for c in data.get("conflicts") or []
+        ]
+        changed = [*(data.get("applied") or []), *(data.get("merged") or [])]
+        return MergeResult(
+            ok=proc.returncode == 0 and not conflicts,
+            applied=[str(item["path"]) for item in changed],
+            conflicts=conflicts,
+            detail=proc.stderr.strip(),
+        )
+
     def remove_checkout(self, card_id: str, base_dir: Path | None = None) -> None:
         names = [p.name for p in self._matching_checkouts(card_id, base_dir)]
         if not names:
@@ -131,6 +186,13 @@ class WorkspaceManager:
         self.config = config or load_workspaces_config(config_dir)
         self.ovnfs = ovnfs or OvnfsManager()
         self.worktree_root = worktree_root or DEFAULT_WORKTREE_ROOT
+
+    def ovnfs_for(self, provider: str) -> OvnfsManager | None:
+        """The ovnfs CLI behind `provider`; None for providers whose checkouts cannot be merged."""
+        spec = self.config.providers.get(provider)
+        if spec is None or spec.kind != "ovnfs":
+            return None
+        return self.ovnfs if spec.binary == self.ovnfs.binary else OvnfsManager(binary=spec.binary)
 
     def _is_git_repo(self, path: Path) -> bool:
         proc = subprocess.run(

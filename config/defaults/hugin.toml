@@ -21,6 +21,9 @@ session_poll_seconds = 1.0
 # How long Tern may stay unreachable before a Tern-hosted worker counts as lost
 tern_unreachable_grace_seconds = 30.0
 
+# Weakest to strongest. A failed merge-conflict resolution is retried once on the next preset.
+preset_escalation = ["cheap", "standard", "deep"]
+
 # Preview sizing (full stdout/stderr is ALWAYS persisted to disk without truncation)
 summary_preview_chars = 240
 stderr_tail_lines = 40

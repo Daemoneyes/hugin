@@ -8,16 +8,20 @@ import sqlite3
 import threading
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol
 
 from hugin.config import RuntimeSettings
 from hugin.models import (
     DEFAULT_PLAYBOOK,
+    MERGE_RESOLVE_ATTEMPTS,
+    MERGE_STATUSES,
     AttemptHandoff,
     Card,
     CardStatus,
     Evidence,
+    MergeConflict,
     Priority,
     Project,
     TimelineEntry,
@@ -109,7 +113,18 @@ CREATE TABLE IF NOT EXISTS cards (
     active_checkout_path TEXT NOT NULL DEFAULT '',
     active_provider TEXT NOT NULL DEFAULT '',
     project_id TEXT NOT NULL DEFAULT 'default',
-    project_prefix TEXT NOT NULL DEFAULT 'HUG'
+    project_prefix TEXT NOT NULL DEFAULT 'HUG',
+    merge_attempt INTEGER NOT NULL DEFAULT 0,
+    merge_conflicts TEXT NOT NULL DEFAULT '[]'
+);
+
+-- The card that last merged each path, to name the other side of a later conflict.
+CREATE TABLE IF NOT EXISTS merged_paths (
+    base_dir TEXT NOT NULL,
+    path TEXT NOT NULL,
+    card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    ts REAL NOT NULL,
+    PRIMARY KEY (base_dir, path)
 );
 
 CREATE TABLE IF NOT EXISTS worker_runs (
@@ -202,6 +217,8 @@ class BoardStore:
             "active_provider": "TEXT NOT NULL DEFAULT ''",
             "project_id": "TEXT NOT NULL DEFAULT 'default'",
             "project_prefix": "TEXT NOT NULL DEFAULT 'HUG'",
+            "merge_attempt": "INTEGER NOT NULL DEFAULT 0",
+            "merge_conflicts": "TEXT NOT NULL DEFAULT '[]'",
         }
         for col, spec in migrations.items():
             if col not in existing:
@@ -386,6 +403,8 @@ class BoardStore:
             active_provider=row["active_provider"] or "",
             project_id=row["project_id"] or "default",
             project_prefix=row["project_prefix"] or "HUG",
+            merge_attempt=int(row["merge_attempt"]),
+            merge_conflicts=[MergeConflict(**c) for c in json.loads(row["merge_conflicts"])],
         )
 
     def _next_card_id(self, project_id: str, prefix: str) -> str:
@@ -673,7 +692,8 @@ class BoardStore:
                 },
                 ensure_ascii=False,
             )
-            passed = exit_code == 0 and bool(commit_sha.strip()) and not card.awaiting_decision
+            merging = card.status in MERGE_STATUSES
+            passed = exit_code == 0 and bool(commit_sha.strip()) and not card.awaiting_decision and not merging
             new_status = CardStatus.DONE if passed else card.status
             self._conn.execute(
                 """
@@ -696,6 +716,8 @@ class BoardStore:
                 verdict = "PASSED (transitioned to done)"
             elif exit_code == 0 and card.awaiting_decision:
                 verdict = "HELD (human decision pending)"
+            elif exit_code == 0 and merging:
+                verdict = "RECORDED (merge in progress; the Merge Queue completes the card)"
             else:
                 verdict = f"REJECTED (exit={exit_code}, remains {card.status.value})"
             self._conn.execute(
@@ -719,7 +741,7 @@ class BoardStore:
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, dimmed = 0, feedback_question = NULL,
+                SET status = ?, dimmed = 0, feedback_question = NULL, merge_attempt = 0,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
@@ -751,6 +773,7 @@ class BoardStore:
             if card is None:
                 raise ValueError(f"card {card_id} not found")
             now = self.clock.now()
+            status = self.start_status(card.depends_on_id)
             new_preset = preset or card.preset
             new_prompt = inject_prompt or card.inject_prompt
             new_iso = isolation or card.isolation
@@ -779,14 +802,15 @@ class BoardStore:
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
-                (CardStatus.RUNNING.value, new_preset, new_prompt, new_iso, description, now, now, card_id),
+                (status.value, new_preset, new_prompt, new_iso, description, now, now, card_id),
             )
             if changes:
                 self._conn.execute(
                     "INSERT INTO decision_overrides (card_id, ts, changes) VALUES (?, ?, ?)",
                     (card_id, now, "; ".join(changes)),
                 )
-            msg = f"Approved & dispatched ({new_preset} · {new_prompt} · {new_iso})."
+            verb = "dispatched" if status == CardStatus.RUNNING else f"queued behind {card.depends_on_id}"
+            msg = f"Approved & {verb} ({new_preset} · {new_prompt} · {new_iso})."
             if changes:
                 msg += " Overrides: " + "; ".join(changes)
             self._conn.execute(
@@ -812,8 +836,8 @@ class BoardStore:
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, feedback_question = NULL, updated_at = ?, status_changed_at = ?,
-                    version = version + 1
+                SET status = ?, feedback_question = NULL, merge_attempt = 0, updated_at = ?,
+                    status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
                 (CardStatus.BLOCKED.value, now, now, card_id),
@@ -936,22 +960,35 @@ class BoardStore:
             return updated
 
     def unblock_card(self, card_id: str, *, note: str) -> Card:
-        """Human unblocks a Blocked card with new input so the worker resumes from its session."""
+        """Human unblocks a Blocked card with new input so the worker resumes from its session.
+
+        Answering a question asked during conflict resolution grants one more resolution turn.
+        """
         with self._lock:
             card = self.get_card(card_id)
             if card is None:
                 raise ValueError(f"card {card_id} not found")
             now = self.clock.now()
             clean_note = note.strip() or "Unblocked by human"
+            resume_merge = bool(card.feedback_question) and card.merge_attempt > 0
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, blocked_reason = '', feedback_question = NULL, dimmed = 0,
+                SET status = ?, blocked_reason = '', feedback_question = NULL, dimmed = 0, merge_attempt = ?,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
-                (CardStatus.RUNNING.value, now, now, card_id),
+                (
+                    (CardStatus.RESOLVING_CONFLICT if resume_merge else CardStatus.RUNNING).value,
+                    MERGE_RESOLVE_ATTEMPTS if resume_merge else 0,
+                    now,
+                    now,
+                    card_id,
+                ),
             )
+            if resume_merge:
+                # The merge is gated on evidence from the turn about to start, not an earlier one.
+                self._conn.execute("UPDATE cards SET evidence_json = NULL WHERE id = ?", (card_id,))
             self._conn.execute(
                 "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
                 (card_id, now, "human", "You (Unblock)", clean_note, TrustLevel.HIGH.value),
@@ -1045,6 +1082,12 @@ class BoardStore:
                 """,
                 (CardStatus.FAILED.value, now, now, CardStatus.RUNNING.value),
             )
+            # Never write to the main folder unprompted after a restart: the human merges again.
+            interrupted = self._conn.execute(
+                "SELECT id FROM cards WHERE status IN (?, ?)", tuple(s.value for s in MERGE_STATUSES)
+            ).fetchall()
+            for row in interrupted:
+                self.abort_merge(str(row["id"]), "server restarted")
             self._conn.commit()
             return cur.rowcount
 
@@ -1107,11 +1150,11 @@ class BoardStore:
                 SELECT a.card_id AS other_id, a.path AS path
                 FROM active_paths a
                 JOIN cards c ON c.id = a.card_id
-                WHERE a.card_id != ? AND c.status = ? AND a.path IN (
+                WHERE a.card_id != ? AND c.status IN (?, ?, ?) AND a.path IN (
                     SELECT path FROM active_paths WHERE card_id = ?
                 )
                 """,
-                (card_id, CardStatus.RUNNING.value, card_id),
+                (card_id, CardStatus.RUNNING.value, *(s.value for s in MERGE_STATUSES), card_id),
             ).fetchall()
             grouped: dict[str, list[str]] = {}
             for r in rows:
@@ -1138,11 +1181,17 @@ class BoardStore:
                 SELECT a.card_id AS other_id, a.path AS path
                 FROM active_paths a
                 JOIN cards c ON c.id = a.card_id
-                WHERE a.card_id != ? AND c.status IN (?, ?) AND a.path IN (
+                WHERE a.card_id != ? AND c.status IN (?, ?, ?, ?) AND a.path IN (
                     SELECT path FROM active_paths WHERE card_id = ?
                 )
                 """,
-                (card_id, CardStatus.RUNNING.value, CardStatus.BLOCKED.value, card_id),
+                (
+                    card_id,
+                    CardStatus.RUNNING.value,
+                    CardStatus.BLOCKED.value,
+                    *(s.value for s in MERGE_STATUSES),
+                    card_id,
+                ),
             ).fetchall()
             if not rows:
                 return None
@@ -1244,6 +1293,7 @@ class BoardStore:
                 """
                 UPDATE cards
                 SET status = ?, dimmed = 0, preset = ?, blocked_reason = '', feedback_question = NULL,
+                    merge_attempt = 0,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
@@ -1301,6 +1351,141 @@ class BoardStore:
             card = self.get_card(card_id)
             assert card is not None
             return card
+
+    def start_status(self, depends_on_id: str | None) -> CardStatus:
+        """Status of a card cleared to start: Blocked (auto-unlocked later) while its dependency is open."""
+        if not depends_on_id:
+            return CardStatus.RUNNING
+        dependency = self.get_card(depends_on_id)
+        if dependency is None:
+            raise ValueError(f"dependency card {depends_on_id} not found")
+        met = dependency.status in (CardStatus.DONE, CardStatus.ARCHIVED)
+        return CardStatus.RUNNING if met else CardStatus.BLOCKED
+
+    def _require(self, card_id: str) -> Card:
+        card = self.get_card(card_id)
+        if card is None:
+            raise ValueError(f"card {card_id} not found")
+        return card
+
+    def _transition(
+        self,
+        card_id: str,
+        status: CardStatus,
+        *,
+        text: str,
+        actor: str = "Merge Queue",
+        kind: str = "system",
+        **columns: str | int | None,
+    ) -> Card:
+        """Move a card to `status`, set extra card columns, and record why (caller holds `_lock`)."""
+        now = self.clock.now()
+        extra = "".join(f", {name} = ?" for name in columns)
+        self._conn.execute(
+            f"UPDATE cards SET status = ?, updated_at = ?, status_changed_at = ?, version = version + 1{extra} "
+            "WHERE id = ?",
+            (status.value, now, now, *columns.values(), card_id),
+        )
+        trust = TrustLevel.HIGH if kind == "human" else TrustLevel.MEDIUM
+        self._conn.execute(
+            "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
+            (card_id, now, kind, actor, text, trust.value),
+        )
+        self._conn.commit()
+        return self._require(card_id)
+
+    def begin_merge(self, card_id: str) -> Card:
+        """Human asks to merge a reviewed card; its verify gates must not be failing."""
+        with self._lock:
+            card = self._require(card_id)
+            if card.status not in (CardStatus.NEEDS_REVIEW, CardStatus.DONE):
+                raise ValueError(f"card {card_id} is {card.status.value}; only reviewed cards can be merged")
+            if card.evidence is not None and card.evidence.exit_code != 0:
+                raise ValueError(f"card {card_id} has failing verify gates (exit={card.evidence.exit_code})")
+            return self._transition(
+                card_id,
+                CardStatus.MERGING,
+                text="Merge & Done: queued for merge.",
+                actor="You (Merge & Done)",
+                kind="human",
+                merge_attempt=0,
+                merge_conflicts="[]",
+            )
+
+    def begin_resolution(self, card_id: str, *, attempt: int, preset: str) -> Card | None:
+        """Start a conflict-resolution turn; None if a human took the card out of the merge."""
+        with self._lock:
+            if self._require(card_id).status not in MERGE_STATUSES:
+                return None
+            return self._transition(
+                card_id,
+                CardStatus.RESOLVING_CONFLICT,
+                text=f"Auto-resolving merge conflict (attempt {attempt}/{MERGE_RESOLVE_ATTEMPTS}, preset={preset}).",
+                merge_attempt=attempt,
+                preset=preset,
+                evidence_json=None,
+            )
+
+    def requeue_merge(self, card_id: str) -> Card:
+        with self._lock:
+            return self._transition(card_id, CardStatus.MERGING, text="Conflicts resolved and gates passed; merging again.")
+
+    def record_merge_failure(
+        self, card_id: str, reason: str, conflicts: list[MergeConflict] | None = None
+    ) -> None:
+        """Remember why a merge or resolution turn failed, accumulating the paths that conflicted."""
+        with self._lock:
+            card = self._require(card_id)
+            known = {c.path: c for c in card.merge_conflicts}
+            for conflict in conflicts or []:
+                known.setdefault(conflict.path, conflict)
+            self._conn.execute(
+                "UPDATE cards SET last_stderr_tail = ?, merge_conflicts = ? WHERE id = ?",
+                (reason, json.dumps([asdict(c) for c in known.values()]), card_id),
+            )
+            paths = dict.fromkeys(c.path for c in conflicts or [])
+            detail = f" [{', '.join(paths)}]" if paths else ""
+            self.append_timeline(card_id, kind="system", actor="Merge Queue", text=f"{reason}{detail}")
+
+    def complete_merge(self, card_id: str, *, base_dir: str, paths: list[str]) -> Card:
+        """Record what reached the main folder and complete the card unless a human intervened."""
+        with self._lock:
+            now = self.clock.now()
+            for path in paths:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO merged_paths (base_dir, path, card_id, ts) VALUES (?, ?, ?, ?)",
+                    (base_dir, path, card_id, now),
+                )
+            text = f"Merged {len(paths)} path(s) into {base_dir}."
+            card = self._require(card_id)
+            if card.status != CardStatus.MERGING:
+                self.append_timeline(card_id, kind="system", actor="Merge Queue", text=text)
+                return self._require(card_id)
+            self._conn.execute("DELETE FROM active_paths WHERE card_id = ?", (card_id,))
+            done = self._transition(card_id, CardStatus.DONE, text=text, merge_attempt=0, merge_conflicts="[]")
+            self._unlock_dependents(card_id)
+            self._conn.commit()
+            return done
+
+    def abort_merge(self, card_id: str, reason: str) -> None:
+        """Hand a card the Merge Queue cannot process back to the human."""
+        with self._lock:
+            if self._require(card_id).status in MERGE_STATUSES:
+                self._transition(
+                    card_id, CardStatus.NEEDS_REVIEW, text=f"Merge stopped: {reason}", merge_attempt=0
+                )
+
+    def merged_by(self, base_dir: str, paths: list[str]) -> list[str]:
+        """Cards that last merged any of `paths` into `base_dir`."""
+        with self._lock:
+            found: dict[str, None] = {}
+            for path in paths:
+                row = self._conn.execute(
+                    "SELECT card_id FROM merged_paths WHERE base_dir = ? AND path = ?", (base_dir, path)
+                ).fetchone()
+                if row:
+                    found[str(row["card_id"])] = None
+            return list(found)
 
     def clear_feedback(self, card_id: str) -> None:
         with self._lock:

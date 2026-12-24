@@ -17,6 +17,7 @@ import pytest
 
 from hugin.adapters import InteractiveHarnessAdapter, MockAdapter, WorkerRunResult
 from hugin.models import Card
+from hugin.store import BoardStore
 
 WAIT_SECONDS = 10.0
 # Far longer than any wait in the tests, so a worker only exits early when the runner stops it.
@@ -256,6 +257,173 @@ class FakeInteractiveAdapter(InteractiveHarnessAdapter):
             on_spawn(proc)
         proc.wait()
         return self.turn_result(cwd=cwd, exit_code=proc.returncode, stdout="", stderr="")
+
+
+_FAKE_OVNFS = '''#!{python}
+import json, shutil, sys, time
+from pathlib import Path
+
+root = Path({root!r})
+state_path = root / "state.json"
+args = sys.argv[1:]
+state = json.loads(state_path.read_text())
+MARK = "<<<<<<<"
+
+
+def log(event):
+    with (root / "events.log").open("a") as handle:
+        handle.write(event + "\\n")
+
+
+def save():
+    tmp = state_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(state_path)
+
+
+def tree(base):
+    return {{p.relative_to(base).as_posix(): p.read_text() for p in Path(base).rglob("*") if p.is_file()}}
+
+
+verb = args[0]
+if verb == "ls":
+    print(json.dumps({{"checkouts": [{{"name": n, "path": c["path"]}} for n, c in state["checkouts"].items()]}}))
+elif verb == "new":
+    name, source = args[args.index("--name") + 1], args[1]
+    path = root / "checkouts" / name
+    shutil.copytree(source, path)
+    state["checkouts"][name] = {{"path": str(path), "source": source, "base": tree(source), "pending": []}}
+    save()
+    print(path)
+elif verb == "rm":
+    found = state["checkouts"].pop(args[1], None)
+    if found is None:
+        sys.exit("not_found")
+    shutil.rmtree(found["path"])
+    save()
+elif verb == "diff":
+    print("")
+elif verb in ("apply", "pull"):
+    if state["broken"]:
+        sys.exit("daemon unavailable")
+    name, dry = args[1], "--dry-run" in args
+    checkout = state["checkouts"][name]
+    path, source = Path(checkout["path"]), Path(checkout["source"])
+    ours, theirs, base = tree(path), tree(source), checkout["base"]
+    conflicts, applied = [], []
+    if verb == "apply":
+        log("apply-start " + name)
+        time.sleep(state["apply_delay"])
+    for rel in sorted(set(ours) | set(theirs)):
+        mine, other = ours.get(rel), theirs.get(rel)
+        pending = rel in checkout["pending"] and MARK in (mine or "")
+        if pending:
+            conflicts.append({{"path": rel, "reason": "conflict markers are not resolved", "markers": True}})
+        elif verb == "apply" and mine != base.get(rel) and mine != other:
+            if other == base.get(rel):
+                applied.append(rel)
+            else:
+                conflicts.append({{"path": rel, "reason": "changed on both sides", "markers": True}})
+        elif verb == "pull" and other != base.get(rel):
+            if mine != base.get(rel) and mine != other:
+                conflicts.append({{"path": rel, "reason": "changed on both sides", "markers": True}})
+                if not dry:
+                    (path / rel).write_text(f"<<<<<<< checkout\\n{{mine}}=======\\n{{other}}>>>>>>> folder\\n")
+                    checkout["pending"].append(rel)
+            elif not dry and mine == base.get(rel):
+                (path / rel).write_text(other)
+            if not dry:
+                base[rel] = other
+    if verb == "apply" and not conflicts:
+        for rel in applied:
+            (source / rel).write_text(ours[rel])
+            base[rel] = ours[rel]
+    save()
+    if verb == "apply":
+        log("apply-end " + name)
+    print(json.dumps({{
+        "applied": [{{"path": rel}} for rel in applied], "merged": [], "conflicts": conflicts,
+    }}))
+    sys.exit(1 if conflicts else 0)
+else:
+    sys.exit("fake ovnfs: unsupported " + " ".join(args))
+'''
+
+
+class FakeOvnfs:
+    """A text-only `ovnfs` double: copy checkouts, atomic apply, and marker-writing pull."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.bin_dir = root / "bin"
+        self.bin_dir.mkdir(parents=True)
+        self._write({"checkouts": {}, "broken": False, "apply_delay": 0})
+        script = self.bin_dir / "ovnfs"
+        script.write_text(_FAKE_OVNFS.format(python=sys.executable, root=str(root)), encoding="utf-8")
+        script.chmod(0o755)
+
+    def _write(self, state: dict[str, Any]) -> None:
+        (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    def configure(self, **values: Any) -> None:
+        state = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        state.update(values)
+        self._write(state)
+
+    def events(self) -> list[str]:
+        log = self.root / "events.log"
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+@pytest.fixture
+def fake_ovnfs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeOvnfs:
+    ovnfs = FakeOvnfs(tmp_path / "fake-ovnfs")
+    monkeypatch.setenv("PATH", f"{ovnfs.bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return ovnfs
+
+
+class ConflictWorkerAdapter(MockAdapter):
+    """Scripted worker for conflict-resolution turns: resolve, fail, skip-gates, ask, or hold."""
+
+    name = "scripted"
+
+    def __init__(self, store: BoardStore, *, script: list[str], resolved_text: str) -> None:
+        super().__init__()
+        self.store = store
+        self.script = script
+        self.resolved_text = resolved_text
+        self.prompts: list[str] = []
+        self.presets: list[str] = []
+        self.cwds: list[str] = []
+        self.busy = threading.Event()
+        self.release = threading.Event()
+
+    def run_card(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool = False,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        action = self.script[len(self.prompts)]
+        self.prompts.append(prompt)
+        self.presets.append(card.preset)
+        self.cwds.append(cwd)
+        if action == "hold":
+            self.busy.set()
+            self.release.wait(timeout=WAIT_SECONDS)
+        if action == "ask":
+            self.store.request_feedback(card.id, "Should the cache be kept (A) or removed (B)?")
+        if action in ("resolve", "skip-gates"):
+            for conflict in card.merge_conflicts:
+                (Path(cwd) / conflict.path).write_text(self.resolved_text, encoding="utf-8")
+        if action == "resolve":
+            self.store.submit_evidence(
+                card_id=card.id, commit_sha="non-git", test_cmd="gates", exit_code=0, summary="gates green"
+            )
+        return super().run_card(card, cwd=cwd, prompt=prompt, resume=resume)
 
 
 def wait_until(predicate: Callable[[], bool], *, timeout: float = WAIT_SECONDS) -> None:

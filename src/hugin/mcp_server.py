@@ -102,7 +102,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "card_submit_evidence",
-        "description": "Submit deterministic test/commit evidence (exit_code=0 transitions card to done).",
+        "description": (
+            "Submit deterministic test/commit evidence (exit_code=0 transitions card to done). "
+            "While resolving a merge conflict it gates the merge instead; the merge queue completes the card."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -179,7 +182,8 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         origin = str(args.get("origin", "user_direct"))
         trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
         auto_start = bool(args.get("auto_start", False)) and trust == TrustLevel.HIGH
-        status = CardStatus.RUNNING if auto_start else CardStatus.AWAITING_APPROVAL
+        depends_on_id = args.get("depends_on_id")
+        status = store.start_status(depends_on_id) if auto_start else CardStatus.AWAITING_APPROVAL
         card = store.create_card(
             title=str(args["title"]),
             description=str(args.get("description", "")),
@@ -191,7 +195,7 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             project_prefix=args.get("project_prefix") or args.get("prefix"),
             prefix=args.get("prefix"),
             parent_id=args.get("parent_id"),
-            depends_on_id=args.get("depends_on_id"),
+            depends_on_id=depends_on_id,
             origin=origin,
             trust=trust,
             preset=preset,

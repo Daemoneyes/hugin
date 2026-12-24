@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import ConflictWorkerAdapter, wait_until
 
 from hugin.adapters import MockAdapter, OmpAdapter
 from hugin.config import (
@@ -314,3 +315,41 @@ def test_live_omp_ephemeral_stays_until_human_done_then_cleans_up(tmp_path: Path
     finally:
         if mgr.is_available():
             mgr.remove_checkout("HUG-LIVE-1", repo)
+
+
+@pytest.mark.skipif(shutil.which("ovnfs") is None, reason="ovnfs not installed")
+def test_live_ovnfs_merge_done_resolves_conflict_and_drops_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "hello.txt").write_text("base\n", encoding="utf-8")
+
+    store = BoardStore(tmp_path / "board.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-500", title="Change the greeting", status=CardStatus.RUNNING)
+    mgr = OvnfsManager()
+    adapter = ConflictWorkerAdapter(store, script=["resolve"], resolved_text="theirs and mine\n")
+    runner = WorkerRunner(store=store, adapter=adapter, workspace_dir=repo, logs_dir=tmp_path / "logs")
+    server = HuginHTTPServer(("127.0.0.1", 0), store=store, runner=runner)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        checkout = mgr.ensure_checkout(repo, "HUG-500")
+        (checkout / "hello.txt").write_text("mine\n", encoding="utf-8")
+        store.set_active_workspace("HUG-500", checkout_path=str(checkout), provider="ovnfs")
+        store.mark_needs_review(card_id="HUG-500", commit_sha="non-git", test_cmd="gates", summary="greeted")
+        (repo / "hello.txt").write_text("theirs\n", encoding="utf-8")
+
+        assert [c["mergeable"] for c in _get(f"{base_url}/api/state")["cards"]] == [True]
+        assert _post(f"{base_url}/api/action", {"kind": "merge_done", "card_id": "HUG-500"})["ok"] is True
+
+        def done() -> bool:
+            card = store.get_card("HUG-500")
+            return card is not None and card.status == CardStatus.DONE
+
+        wait_until(done)
+        wait_until(lambda: not checkout.exists())
+        assert adapter.cwds == [str(checkout)]
+        assert (repo / "hello.txt").read_text(encoding="utf-8") == "theirs and mine\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        mgr.remove_checkout("HUG-500", repo)

@@ -13,6 +13,8 @@ DEFAULT_PLAYBOOK = "prompts/implement.md"
 ISOLATION_MODES = ("ovnfs_ephemeral", "ovnfs_mergeable", "host_direct")
 ISOLATION_ALIASES = {"ovnfs": "ovnfs_mergeable"}
 _PLAYBOOK_PATH = re.compile(r"prompts/[\w.-]+\.md")
+# Conflict-resolution turns a worker gets (the second on a stronger preset) before a human is asked.
+MERGE_RESOLVE_ATTEMPTS = 2
 
 
 def is_playbook_path(value: str) -> bool:
@@ -36,6 +38,14 @@ class CardStatus(StrEnum):
     FAILED = "failed"
     DONE = "done"
     ARCHIVED = "archived"
+    MERGING = "merging"
+    RESOLVING_CONFLICT = "resolving_conflict"
+
+
+# Statuses in which a worker turn runs for the card.
+WORKER_STATUSES = (CardStatus.RUNNING, CardStatus.RESOLVING_CONFLICT)
+# Statuses owned by the Merge Queue: only a successful apply may complete such a card.
+MERGE_STATUSES = (CardStatus.MERGING, CardStatus.RESOLVING_CONFLICT)
 
 
 class TrustLevel(StrEnum):
@@ -100,6 +110,16 @@ class Evidence:
             "diff_stat": self.diff_stat,
             "diff": self.diff_text or self.diff_stat,
         }
+
+
+@dataclass(slots=True)
+class MergeConflict:
+    """A path that could not be merged between a card checkout and its main folder."""
+
+    path: str
+    reason: str
+    # Text conflicts are marked inside the file; binary and delete/modify conflicts are not.
+    markers: bool = False
 
 
 @dataclass(slots=True)
@@ -178,6 +198,8 @@ class Card:
     active_provider: str = ""
     project_id: str = "default"
     project_prefix: str = "HUG"
+    merge_attempt: int = 0
+    merge_conflicts: list[MergeConflict] = field(default_factory=list)
 
     @property
     def project(self) -> str:
@@ -225,6 +247,7 @@ class Card:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "approved_sha": self.approved_sha,
+            "merge": {"attempt": self.merge_attempt, "conflicts": [c.path for c in self.merge_conflicts]},
             "session_id": self.session_id,
             "evidence": self.evidence.to_dict() if self.evidence else None,
             "feedback_request": {"question": self.feedback_question, "options": []} if self.feedback_question else None,

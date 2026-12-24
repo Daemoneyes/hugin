@@ -43,6 +43,49 @@ Completion never depends on the terminal: it comes from MCP evidence, or from th
 
 Set `session_backend = "subprocess"` in `hugin.toml` to always run headlessly. `session_poll_seconds` and `tern_unreachable_grace_seconds` control how Tern sessions are watched.
 
+## Card lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> awaiting_approval
+  awaiting_approval --> running: Approve (create isolated checkout)
+  running --> needs_review: Turn finishes + gates pass
+  running --> blocked: Block / card_request_decision
+  blocked --> running: Unblock & Resume
+  needs_review --> running: Send & Resume
+  needs_review --> merging: Merge & Done (serial queue)
+  merging --> done: apply clean + cleanup checkout
+  merging --> resolving_conflict: conflict (ovnfs pull into checkout)
+  resolving_conflict --> merging: worker resolves + gates pass
+  resolving_conflict --> blocked: incompatible logic or attempts exhausted (A/B decision)
+  needs_review --> done: Force Done (skip merge)
+```
+
+Every `needs_review` / `failed` reply bar runs **Send & Resume** against the card's original session rather than leaving an inert note. `Blocked` cards are never auto-deleted.
+
+## Review architecture (planned config hooks)
+
+Hugin owns review **orchestration and configuration**, not domain-specific checklists. Review rules live in external pluggable skills/playbooks configured in `hugin.toml`:
+
+- **Tier 1 (lightweight summary):** Runs when a card enters `needs_review` to summarize what changed, the `diff --stat`, verification gates run, and remaining risks.
+- **Tier 2 (independent deep review):** Runs in a fresh read-only context (never the author worker's session) on demand or automatically for high-risk changes. Additional parallel review lenses (e.g. adversarial correctness, database, network, cache/Redis) can be attached as external skills without changing Hugin core.
+
+```toml
+[review]
+tier1_skill = ""           # Optional lightweight PR/card summary skill
+tier2_preset = "deep"      # Preset used for independent review passes
+tier2_mode = "on_demand"   # "off" | "on_demand" | "auto"
+tier2_lenses = []          # Pluggable read-only skills/prompts run in parallel
+```
+
+## Merge Queue
+
+A card isolated as `ovnfs_mergeable` offers **Merge & Done** once it is in `Needs Review`. Merges run one at a time per repository with `ovnfs apply --atomic`; when the merge is clean and the card's gates passed, the card becomes `done` and its checkout is removed. **Done without merging** leaves the checkout unapplied.
+
+On a conflict the main folder is left untouched. Hugin pulls the folder's newer files into the card's own checkout (`resolving_conflict`) and the same worker resolves them and reruns the gates before the card is queued again. A second attempt runs on the next model preset (`preset_escalation` in `hugin.toml`) with a compact Conflict Handoff Brief: conflicted files, `stderr_tail`, both cards' structured summaries, a `trust=medium` boundary note, and read-only log file pointers for both cards (full transcripts are never inlined). If that also fails, or the two changes contradict each other, the card is blocked with a plain A-or-B question; answering it resumes the merge.
+
+A card with an unfinished `depends_on` card stays `blocked` when it is approved or auto-started, and starts when that card is `done`.
+
 ## MCP tools
 
 - `board_list` — list active cards
@@ -59,7 +102,7 @@ Set `session_backend = "subprocess"` in `hugin.toml` to always run headlessly. `
 - The core is harness-agnostic; harness integration uses a thin adapter interface.
 - SQLite WAL is the sole runtime source of truth, with on-demand Markdown/JSONL export.
 - `Blocked` cards are never automatically deleted.
-- AI work reaches `done` only with deterministic evidence; humans may force completion.
+- AI work reaches `done` only with deterministic evidence; humans may force completion. A queued merge reaches `done` only after it is applied to the main folder.
 - Deterministic safety and trust rules remain authoritative over the pluggable decision model.
 - Workers coordinate through declared active paths, not point-to-point agent messaging.
 - Hugin has no dependency on an external memory system.
