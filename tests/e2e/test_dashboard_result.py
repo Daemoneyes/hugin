@@ -13,6 +13,17 @@ from hugin.server import DASHBOARD_HTML
 
 NODE_TIMEOUT_SECONDS = 20
 
+
+def test_dashboard_loads_offline_mermaid_and_defines_render_fallback() -> None:
+    assert '<script src="/static/mermaid.min.js"></script>' in DASHBOARD_HTML
+    assert "function renderMermaidIn(root)" in DASHBOARD_HTML
+    assert "startOnLoad: false" in DASHBOARD_HTML
+    assert "securityLevel: 'strict'" in DASHBOARD_HTML
+    assert '<pre class="mermaid-error"><code>' in DASHBOARD_HTML
+    assert ".mermaid-block" in DASHBOARD_HTML
+    assert ".mermaid-error" in DASHBOARD_HTML
+    assert ".callout" in DASHBOARD_HTML
+
 # Just enough DOM for the dashboard script: elements are plain bags of properties.
 _HARNESS = """
 const elements = {};
