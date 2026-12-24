@@ -657,7 +657,7 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                 {"ok": True, "path": str(p), "content": content, "html": render_markdown(content)},
             )
             return
-        if path == "/events":
+        if path in ("/events", "/api/events"):
             self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
