@@ -13,6 +13,15 @@ DEFAULT_PLAYBOOK = "prompts/implement.md"
 ISOLATION_MODES = ("ovnfs_ephemeral", "ovnfs_mergeable", "host_direct")
 ISOLATION_ALIASES = {"ovnfs": "ovnfs_mergeable"}
 _PLAYBOOK_PATH = re.compile(r"prompts/[\w.-]+\.md")
+_PLAYBOOK_KINDS = {
+    "prompts/research.md": "SPIKE",
+    DEFAULT_PLAYBOOK: "FEAT",
+    "prompts/rca.md": "RCA",
+    "prompts/review.md": "REVIEW",
+    "prompts/draft.md": "CHORE",
+}
+_FALLBACK_KIND = "FEAT"
+_BUG_TITLE = re.compile(r"\b(?:fix(?:es|ed)?|bug(?:s|fix(?:es)?)?|hotfix)\b", re.IGNORECASE)
 # Conflict-resolution turns a worker gets (the second on a stronger preset) before a human is asked.
 MERGE_RESOLVE_ATTEMPTS = 2
 
@@ -214,10 +223,18 @@ class Card:
         """The worker asked a question and is paused until the human answers."""
         return self.status == CardStatus.BLOCKED and bool(self.feedback_question)
 
+    @property
+    def kind(self) -> str:
+        """Display tag derived from the playbook; a fix or bug title turns implementation work into BUG."""
+        if self.inject_prompt == DEFAULT_PLAYBOOK and _BUG_TITLE.search(self.title):
+            return "BUG"
+        return _PLAYBOOK_KINDS.get(self.inject_prompt, _FALLBACK_KIND)
+
     def to_dict(self, timeline: list[TimelineEntry] | None = None, overlap: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
             "id": self.id,
             "title": self.title,
+            "kind": self.kind,
             "description": self.description,
             "workspace_dir": self.workspace_dir,
             "blocked_reason": self.blocked_reason,
@@ -246,6 +263,7 @@ class Card:
             "version": self.version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "status_changed_at": self.status_changed_at,
             "approved_sha": self.approved_sha,
             "merge": {"attempt": self.merge_attempt, "conflicts": [c.path for c in self.merge_conflicts]},
             "session_id": self.session_id,

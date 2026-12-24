@@ -10,11 +10,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from hugin.adapters import build_attempt_handoff
 from hugin.config import RuntimeSettings, load_presets, load_settings
-from hugin.models import MERGE_RESOLVE_ATTEMPTS, CardStatus, Priority, TrustLevel
+from hugin.models import MERGE_RESOLVE_ATTEMPTS, Card, CardStatus, Priority, TrustLevel
 from hugin.report import render_markdown, result_view
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore
@@ -407,27 +407,37 @@ class HuginHTTPServer(ThreadingHTTPServer):
             for q in dead:
                 self._subscribers.remove(q)
 
-    def snapshot(self) -> dict[str, Any]:
-        cards_out = []
-        for c in self.store.list_cards(include_archived=False):
-            tl = self.store.list_timeline(c.id)
-            ov = self.store.get_overlap_for_card(c.id)
-            mergeable = self.runner is not None and self.runner.is_mergeable(c)
-            card_data = c.to_dict(timeline=tl, overlap=ov)
-            card_data["description_html"] = render_markdown(c.description)
-            card_data["description_long"] = (
-                len(c.description) > LONG_BRIEF_CHARACTERS or c.description.count("\n") > LONG_BRIEF_LINES
-            )
-            card_data["timeline"] = [
-                {**entry.to_dict(), "text_html": render_markdown(entry.text)} for entry in tl
+    def _card_view(self, card: Card) -> dict[str, Any]:
+        tl = self.store.list_timeline(card.id)
+        data = card.to_dict(timeline=tl, overlap=self.store.get_overlap_for_card(card.id))
+        data["description_html"] = render_markdown(card.description)
+        data["description_long"] = (
+            len(card.description) > LONG_BRIEF_CHARACTERS or card.description.count("\n") > LONG_BRIEF_LINES
+        )
+        data["timeline"] = [{**entry.to_dict(), "text_html": render_markdown(entry.text)} for entry in tl]
+        data["mergeable"] = self.runner is not None and self.runner.is_mergeable(card)
+        data["result"] = result_view(card)
+        return data
+
+    def archive(self, *, project: str = "", kind: str = "", query: str = "") -> dict[str, Any]:
+        """Finished cards, most recently active first; empty filters match every card."""
+        kind = kind.upper()
+        needle = query.casefold()
+        return {
+            "cards": [
+                self._card_view(c)
+                for c in self.store.list_finished_cards()
+                if (not project or c.project_id == project)
+                and (not kind or c.kind == kind)
+                and (not needle or any(needle in text.casefold() for text in (c.id, c.title, c.description)))
             ]
-            cards_out.append(
-                {**card_data, "mergeable": mergeable, "result": result_view(c)}
-            )
+        }
+
+    def snapshot(self) -> dict[str, Any]:
         preset_specs = load_presets(self.config_dir)
         return {
             "dnd_mode": self.dnd_mode,
-            "cards": cards_out,
+            "cards": [self._card_view(c) for c in self.store.list_cards(include_archived=False)],
             "overrides": self.store.list_overrides(),
             "presets": [[p.name, p.label] for p in preset_specs.values()],
             "prompts": DEFAULT_PROMPTS,
@@ -459,7 +469,8 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
         return out
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        url = urlparse(self.path)
+        path = url.path
         if path in ("/", "/index.html"):
             raw = DASHBOARD_HTML.encode("utf-8")
             self.send_response(HTTPStatus.OK)
@@ -470,6 +481,15 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             self._send_json(HTTPStatus.OK, self.server.snapshot())
+            return
+        if path == "/api/archive":
+            params = {key: values[0] for key, values in parse_qs(url.query).items()}
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.archive(
+                    project=params.get("project", ""), kind=params.get("kind", ""), query=params.get("q", "")
+                ),
+            )
             return
         if path.startswith("/api/output/"):
             cid = path.removeprefix("/api/output/")
