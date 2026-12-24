@@ -10,7 +10,7 @@ import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
@@ -65,6 +65,16 @@ class ReviewCtx:
         with urllib.request.urlopen(url) as resp:
             out: dict[str, Any] = json.loads(resp.read())
             return out
+
+    def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_address[1]}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request) as resp:
+            return cast(dict[str, Any], json.loads(resp.read()))
 
     def result(self) -> dict[str, Any] | None:
         card = next(c for c in self.get("/api/state")["cards"] if c["id"] == CARD_ID)
@@ -438,6 +448,24 @@ def library_served(review: ReviewCtx) -> None:
     assert headers["Content-Type"].startswith("text/javascript")
     assert headers["Cache-Control"] == "public, max-age=86400, immutable"
     assert b"mermaid" in body
+
+
+@when("the dashboard posts a deep review action")
+def post_deep_review(review: ReviewCtx) -> None:
+    review.state = review.post("/api/action", {"kind": "deep_review", "card_id": CARD_ID})
+
+
+@then("the state contains a DEEP child with the deep review preset and prompt")
+def deep_review_child(review: ReviewCtx) -> None:
+    child_id = review.state["child_card_id"]
+    state = review.get("/api/state")
+    child = next(card for card in state["cards"] if card["id"] == child_id)
+    assert child["parent_id"] == CARD_ID
+    assert child["priority"] == "DEEP"
+    assert child["preset"] == "deep"
+    assert child["inject_prompt"] == "prompts/review.md"
+    assert child["isolation"] == "ovnfs_ephemeral"
+    assert child["origin"] == "user_direct"
 
 
 @when("files outside the static allowlist are requested")

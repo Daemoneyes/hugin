@@ -94,3 +94,8 @@ Feature: Result / Review card
   Scenario: The static route serves nothing but its allowlisted files
     When files outside the static allowlist are requested
     Then every such request is not found
+
+  Scenario: A deep review starts as a read-only child of a needs-review card
+    Given a card ready for review with summary "Ready for deep review"
+    When the dashboard posts a deep review action
+    Then the state contains a DEEP child with the deep review preset and prompt

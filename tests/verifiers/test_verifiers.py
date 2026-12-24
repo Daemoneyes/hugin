@@ -66,6 +66,28 @@ def test_done_card_merge_buttons_are_not_rendered() -> None:
     assert "c.status==='needs_review'||c.status==='done'" not in DASHBOARD_HTML
 
 
+def test_deep_review_is_limited_to_needs_review() -> None:
+    assert "c.status==='needs_review'?`<button" in DASHBOARD_HTML
+    assert "Deep Review" in DASHBOARD_HTML
+    server_source = (Path(__file__).resolve().parents[2] / "src/hugin/server.py").read_text(encoding="utf-8")
+    assert 'elif kind == "deep_review":' in server_source
+
+
+def test_fallback_review_defaults_and_prompt(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    routes = (root / "config/defaults/routes.toml").read_text(encoding="utf-8")
+    prompt = (root / "config/defaults/prompts/review.md").read_text(encoding="utf-8")
+    fallback = routes.split("[fallback]", 1)[1]
+    assert 'preset = "cheap"' in fallback
+    for heading in (
+        "## Quick Context", "## Review Boundary", "## Partition Tags", "## Visual Review Map",
+        "## Behavioral Contract", "## Symbol-Level Focus", "## Risk-Ranked Reviewer Questions",
+        "## Verification / Evidence Map", "## Evidence Limits / Open Decisions", "## Mechanical Appendix",
+    ):
+        assert heading in prompt
+    assert "Mermaid first" in prompt
+
+
 def test_export_markdown_and_jsonl(tmp_path: Path) -> None:
     store = BoardStore(tmp_path / "hugin.sqlite", clock=SimulatedClock())
     store.create_card(card_id="HUG-12", title="Export check", status=CardStatus.RUNNING)
