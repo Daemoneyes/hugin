@@ -1,13 +1,16 @@
 """Worker result presentation: safe Markdown rendering, one-line summaries and the card result view.
 
 Worker output is untrusted. The renderer HTML-escapes the whole source before parsing any Markdown, so the
-only tags in its output are the ones it emits itself, and links are limited to web and mail URLs.
+only tags in its output are the ones it emits itself, and links are limited to web and mail URLs. SVG fences
+are parsed as XML and re-serialized from an element and attribute allowlist, never passed through.
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from hugin.models import Card, CardStatus
@@ -28,6 +31,38 @@ _BOLD = re.compile(r"(?<![^\s(\[{])(\*\*|__)(?=\S)(.+?)(?<=\S)\1(?!\w)")
 _ITALIC = re.compile(r"(?<![^\s(\[{])([*_])(?=[^\s*_])(.+?)(?<=[^\s*_])\1(?!\w)")
 # NUL never survives into the parsed source, so it safely marks spans that are already rendered.
 _STASHED = re.compile("\x00(\\d+)\x00")
+# Quote markers and callout tags are matched against already escaped text.
+_QUOTE = re.compile(r"^ {0,3}&gt; ?")
+_CALLOUT = re.compile(r"^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.IGNORECASE)
+# Quotes nested deeper than this stay literal text, so hostile input cannot exhaust the recursion limit.
+MAX_QUOTE_DEPTH = 16
+
+_SVG_NS = "http://www.w3.org/2000/svg"
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+_SVG_TAGS = frozenset(
+    "svg g defs path rect circle ellipse line polyline polygon text tspan marker linearGradient stop clipPath".split()
+)
+# No "style", "class" or "filter": they reach dashboard CSS or external resources.
+_SVG_ATTRS = frozenset(
+    """id x y x1 y1 x2 y2 cx cy r rx ry dx dy width height d points transform viewBox preserveAspectRatio
+    fill fill-opacity fill-rule stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray
+    stroke-dashoffset stroke-opacity stroke-miterlimit opacity color vector-effect paint-order
+    font-family font-size font-weight font-style letter-spacing text-anchor dominant-baseline alignment-baseline
+    marker-start marker-mid marker-end markerWidth markerHeight markerUnits refX refY orient
+    offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod
+    clip-path clip-rule clipPathUnits""".split()
+)
+_SVG_URL_REF = re.compile(r"""url\(\s*(["']?)#([\w.:-]+)\1\s*\)""")
+_SVG_FRAGMENT = re.compile(r"#([\w.:-]+)")
+# Hex digits of the source hash that scope the ids of one drawing.
+SVG_ID_HASH_LENGTH = 8
+
+_OVNFS_FILE = re.compile(r"^[A-Z]\t(.+)\t\+(\d+) -(\d+)$")
+_OVNFS_TOTAL = re.compile(r"^(\d+) paths? changed, \+(\d+) -(\d+)$")
+_GIT_FILE = re.compile(r"^\s*(.+?)\s+\|\s+(?:(Bin\b.*)|(\d+)(?:\s+(\+*)(-*))?)$")
+_GIT_TOTAL = re.compile(
+    r"^\s*(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?$"
+)
 
 
 def _emphasis(text: str) -> str:
@@ -74,7 +109,7 @@ def _starts_block(lines: list[str], at: int) -> bool:
     line = lines[at]
     return (
         not line.strip()
-        or any(p.match(line) for p in (_FENCE, _HEADING, _RULE, _LIST_ITEM))
+        or any(p.match(line) for p in (_FENCE, _HEADING, _RULE, _LIST_ITEM, _QUOTE))
         or _starts_table(lines, at)
     )
 
@@ -88,11 +123,101 @@ def _fence_end(lines: list[str], at: int, marker: str) -> int:
     return len(lines)
 
 
+def _svg_value(value: str, scope: str) -> str | None:
+    """`value` with local url() references scoped, or None when it could reach outside the drawing."""
+    # CSS escapes could spell url() past the check below.
+    if "\\" in value or "javascript:" in value.lower():
+        return None
+    if "url(" not in value.lower():
+        return value
+    ref = _SVG_URL_REF.fullmatch(value.strip())
+    return f"url(#{scope}{ref[2]})" if ref else None
+
+
+def _svg_open_tag(element: ET.Element, tag: str, scope: str) -> str:
+    out = [f"<{tag}"]
+    for name, value in element.attrib.items():
+        safe: str | None = None
+        if name in ("href", _XLINK_HREF):
+            ref = _SVG_FRAGMENT.fullmatch(value.strip())
+            name, safe = "href", f"#{scope}{ref[1]}" if ref else None
+        elif name == "id":
+            safe = scope + value
+        elif name in _SVG_ATTRS:
+            safe = _svg_value(value, scope)
+        if safe is not None:
+            out.append(f' {name}="{html.escape(safe)}"')
+    out.append(">")
+    return "".join(out)
+
+
+def _svg_tag(element: ET.Element) -> str | None:
+    """Local name of an allowed SVG element, or None."""
+    tag = element.tag.removeprefix(f"{{{_SVG_NS}}}")
+    return tag if tag in _SVG_TAGS else None
+
+
+def _sanitize_svg(source: str) -> str | None:
+    """Rebuild an SVG drawing from the allowlist, or None when `source` is not a parseable one.
+
+    Disallowed elements are dropped with their content. Ids are prefixed so that a drawing can neither
+    shadow dashboard elements nor borrow the gradients and markers of another drawing.
+    """
+    # Entity declarations allow expansion attacks and a drawing never needs a document type.
+    if "<!DOCTYPE" in source or "<!ENTITY" in source:
+        return None
+    try:
+        root = ET.fromstring(source.strip())
+    except (ET.ParseError, ValueError):
+        return None
+    if _svg_tag(root) != "svg":
+        return None
+    scope = f"svg-{hashlib.sha256(source.encode()).hexdigest()[:SVG_ID_HASH_LENGTH]}-"
+    out: list[str] = []
+    # An explicit stack keeps deeply nested drawings away from the recursion limit.
+    pending: list[ET.Element | str] = [root]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            out.append(node)
+            continue
+        tag = _svg_tag(node)
+        if tag is None:
+            continue
+        out.append(_svg_open_tag(node, tag, scope))
+        out.append(html.escape(node.text or ""))
+        pending.append(f"</{tag}>")
+        for child in reversed(node):
+            pending.append(html.escape(child.tail or ""))
+            pending.append(child)
+    return "".join(out)
+
+
 def _code_block(lines: list[str], at: int, fence: re.Match[str]) -> tuple[str, int]:
     end = _fence_end(lines, at, fence[2])
     indent = len(fence[1])
     body = "\n".join(line[min(indent, len(line) - len(line.lstrip())) :] for line in lines[at + 1 : end])
-    return f"<pre><code>{body}</code></pre>", end + 1
+    info = lines[at][fence.end() :].split()
+    language = info[0] if info else ""
+    kind = language.lower()
+    if kind == "mermaid":
+        return f'<div class="mermaid-block" data-mermaid>{body}</div>', end + 1
+    if kind == "svg" and (drawing := _sanitize_svg(html.unescape(body))) is not None:
+        return f'<div class="svg-block">{drawing}</div>', end + 1
+    attr = f' class="lang-{language}"' if language else ""
+    return f"<pre><code{attr}>{body}</code></pre>", end + 1
+
+
+def _quote(lines: list[str], at: int, depth: int) -> tuple[str, int]:
+    inner: list[str] = []
+    while at < len(lines) and (marker := _QUOTE.match(lines[at])):
+        inner.append(lines[at][marker.end() :])
+        at += 1
+    if callout := _CALLOUT.match(inner[0]):
+        kind = callout[1].lower()
+        title = f'<div class="callout-title">{kind.title()}</div>'
+        return f'<div class="callout callout-{kind}">{title}{_blocks(inner[1:], depth + 1)}</div>', at
+    return f"<blockquote>{_blocks(inner, depth + 1)}</blockquote>", at
 
 
 def _table(lines: list[str], at: int) -> tuple[str, int]:
@@ -151,9 +276,8 @@ def _list(lines: list[str], at: int) -> tuple[str, int]:
     return "".join(out), at
 
 
-def render_markdown(source: str) -> str:
-    """Render the Markdown subset used by worker reports into HTML that is safe to inject."""
-    lines = html.escape(source.replace("\x00", ""), quote=True).splitlines()
+def _blocks(lines: list[str], depth: int = 0) -> str:
+    """Render escaped source lines; `depth` counts the enclosing quotes."""
     out: list[str] = []
     at = 0
     while at < len(lines):
@@ -162,6 +286,9 @@ def render_markdown(source: str) -> str:
             at += 1
         elif fence := _FENCE.match(line):
             block, at = _code_block(lines, at, fence)
+            out.append(block)
+        elif depth < MAX_QUOTE_DEPTH and _QUOTE.match(line):
+            block, at = _quote(lines, at, depth)
             out.append(block)
         elif heading := _HEADING.match(line):
             level = len(heading[1])
@@ -185,6 +312,11 @@ def render_markdown(source: str) -> str:
     return "\n".join(out)
 
 
+def render_markdown(source: str) -> str:
+    """Render the Markdown subset used by worker reports into HTML that is safe to inject."""
+    return _blocks(html.escape(source.replace("\x00", ""), quote=True).splitlines())
+
+
 def summary_line(text: str) -> str:
     """First line of prose in `text` as plain text, or "" when it only holds headings, rules or code."""
     lines = text.splitlines()
@@ -202,10 +334,42 @@ def summary_line(text: str) -> str:
             plain = (item[3] if item else line).strip().lstrip("> ")
             plain = _LINK.sub(r"\1", _CODE_SPAN.sub(r"\2", plain))
             plain = _ITALIC.sub(r"\2", _BOLD.sub(r"\2", plain)).strip()
-            if plain:
+            if plain and not _CALLOUT.match(plain):
                 return plain
             at += 1
     return ""
+
+
+def _diff_footprint(diff_stat: str) -> dict[str, Any]:
+    """Per-file line counts from `git diff --stat` or `ovnfs diff --stat` output.
+
+    Totals come from the summary line when there is one. git scales the graph of large changes, so its
+    per-file split is apportioned from the graph and may be off by rounding.
+    """
+    files: list[dict[str, Any]] = []
+    totals: tuple[int, int, int] | None = None
+    for line in diff_stat.splitlines():
+        if ovnfs := _OVNFS_FILE.match(line):
+            files.append({"path": ovnfs[1], "add": int(ovnfs[2]), "del": int(ovnfs[3])})
+        elif total := _OVNFS_TOTAL.match(line) or _GIT_TOTAL.match(line):
+            totals = (int(total[1]), int(total[2] or 0), int(total[3] or 0))
+        elif git := _GIT_FILE.match(line):
+            changed = 0 if git[2] else int(git[3])
+            plus, minus = len(git[4] or ""), len(git[5] or "")
+            add = round(changed * plus / (plus + minus)) if plus + minus else 0
+            files.append({"path": git[1], "add": add, "del": changed - add if plus + minus else 0})
+    files_changed, total_add, total_del = totals or (
+        len(files),
+        sum(f["add"] for f in files),
+        sum(f["del"] for f in files),
+    )
+    return {
+        "diff_stat": diff_stat,
+        "diff_files": files,
+        "files_changed": files_changed,
+        "total_add": total_add,
+        "total_del": total_del,
+    }
 
 
 def result_view(card: Card) -> dict[str, Any] | None:
@@ -219,18 +383,25 @@ def result_view(card: Card) -> dict[str, Any] | None:
             "commit_sha": "",
             "test_cmd": "",
             "summary": summary_line(card.last_stderr_tail),
-            "diff_stat": card.last_diff_stat,
+            **_diff_footprint(card.last_diff_stat),
         }
     ev = card.evidence
     if ev is None:
         if not card.last_output_path:
             return None
-        return {"failed": False, "exit_code": None, "commit_sha": "", "test_cmd": "", "summary": "", "diff_stat": ""}
+        return {
+            "failed": False,
+            "exit_code": None,
+            "commit_sha": "",
+            "test_cmd": "",
+            "summary": "",
+            **_diff_footprint(""),
+        }
     return {
         "failed": False,
         "exit_code": ev.exit_code,
         "commit_sha": ev.commit_sha,
         "test_cmd": ev.test_cmd,
         "summary": summary_line(ev.summary),
-        "diff_stat": ev.diff_stat,
+        **_diff_footprint(ev.diff_stat),
     }
