@@ -1,0 +1,267 @@
+"""Thin HarnessAdapter boundary (Mock, live/dry-run OMP, ACP) + Attempt Handoff Brief builder."""
+
+from __future__ import annotations
+
+import subprocess
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from hugin.config import PresetSpec, RuntimeSettings, load_presets, load_settings
+from hugin.models import AttemptHandoff, Card, TrustLevel
+from hugin.store import BoardStore
+
+GIT_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+@dataclass(slots=True)
+class WorkerRunResult:
+    exit_code: int
+    commit_sha: str
+    test_cmd: str
+    summary: str
+    diff_stat: str = ""
+    stderr_tail: str = ""
+    full_stdout: str = ""
+    full_stderr: str = ""
+
+
+class HarnessAdapter(ABC):
+    """Thin harness-agnostic execution boundary (OMP, ACP, OpenCode, Mock)."""
+
+    name: str
+
+    @abstractmethod
+    def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
+        """Construct the headless invocation argv for this harness."""
+
+    @abstractmethod
+    def run_card(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool = False,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        """Execute one headless turn for a card and return full output + objective exit evidence."""
+
+
+class MockAdapter(HarnessAdapter):
+    name = "mock"
+
+    def __init__(self, *, exit_code: int = 0, commit_sha: str = "mock001", summary: str = "mock ok") -> None:
+        self._exit_code = exit_code
+        self._commit_sha = commit_sha
+        self._summary = summary
+
+    def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
+        cmd = ["mock-harness", "--card", card.id, "--preset", card.preset, "--cwd", cwd]
+        if resume:
+            cmd.append("--resume")
+        return cmd
+
+    def run_card(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool = False,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        return WorkerRunResult(
+            exit_code=self._exit_code,
+            commit_sha=self._commit_sha,
+            test_cmd="mock-test",
+            summary=self._summary,
+            diff_stat="1 file changed",
+            stderr_tail="" if self._exit_code == 0 else "mock failure",
+            full_stdout=f"# Mock Report ({card.id})\n{self._summary}\n",
+            full_stderr="" if self._exit_code == 0 else "mock failure\n",
+        )
+
+
+def _git_head_sha(cwd: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", cwd, "rev-parse", "--short", "HEAD"],
+        text=True,
+        capture_output=True,
+        timeout=GIT_PROBE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "non-git"
+
+
+def _git_diff_stat(cwd: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", cwd, "diff", "--stat"],
+        text=True,
+        capture_output=True,
+        timeout=GIT_PROBE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+class OmpAdapter(HarnessAdapter):
+    name = "omp"
+
+    def __init__(
+        self,
+        *,
+        live: bool = False,
+        config_dir: Path | None = None,
+        dry_run_result: WorkerRunResult | None = None,
+        extra_args: list[str] | None = None,
+        timeout_seconds: float | None = None,
+        settings: RuntimeSettings | None = None,
+    ) -> None:
+        self._live = live
+        self._config_dir = config_dir
+        self._dry_run_result = dry_run_result
+        self._extra_args = extra_args or []
+        self._timeout_seconds = timeout_seconds
+        self._settings = settings or load_settings(config_dir)
+
+    def _resolve_preset(self, preset_name: str) -> PresetSpec | None:
+        presets = load_presets(self._config_dir)
+        return presets.get(preset_name)
+
+    def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
+        spec = self._resolve_preset(card.preset)
+        cmd = ["omp", "-p", "--wait-async"]
+        if resume:
+            cmd.append(f"--resume={card.session_id}")
+        else:
+            cmd.append(f"--session-id={card.session_id}")
+        if spec is not None:
+            cmd.extend(
+                [
+                    f"--model={spec.default_model}",
+                    f"--smol={spec.smol_model}",
+                    f"--slow={spec.slow_model}",
+                    f"--plan={spec.plan_model}",
+                ]
+            )
+        cmd.extend(self._extra_args)
+        cmd.append(prompt)
+        return cmd
+
+    def run_card(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool = False,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        if self._dry_run_result is not None:
+            return self._dry_run_result
+        if not self._live:
+            return WorkerRunResult(
+                exit_code=0,
+                commit_sha="dryrun",
+                test_cmd="omp-dry-run",
+                summary=f"Dry-run via {' '.join(self.build_command(card, cwd=cwd, prompt=prompt, resume=resume)[:4])}",
+                diff_stat="",
+                full_stdout=f"# Dry-Run Output ({card.id})\nNo live worker executed.\n",
+            )
+        cmd = self.build_command(card, cwd=cwd, prompt=prompt, resume=resume)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        if on_spawn is not None:
+            on_spawn(proc)
+        try:
+            full_stdout, full_stderr = proc.communicate(timeout=self._timeout_seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            full_stdout, full_stderr = proc.communicate()
+
+        non_empty = [ln.strip() for ln in (full_stdout or "").splitlines() if ln.strip()]
+        preview_limit = self._settings.summary_preview_chars
+        summary = non_empty[0][:preview_limit] if non_empty else f"omp exited {proc.returncode}"
+        stderr_lines = (full_stderr or "").strip().splitlines()
+        stderr_tail = "\n".join(stderr_lines[-self._settings.stderr_tail_lines :])
+        return WorkerRunResult(
+            exit_code=int(proc.returncode or 0),
+            commit_sha=_git_head_sha(cwd),
+            test_cmd="omp -p --wait-async",
+            summary=summary,
+            diff_stat=_git_diff_stat(cwd),
+            stderr_tail=stderr_tail,
+            full_stdout=full_stdout or "",
+            full_stderr=full_stderr or "",
+        )
+
+
+class AcpAdapter(HarnessAdapter):
+    name = "acp"
+
+    def __init__(self, *, dry_run_result: WorkerRunResult | None = None) -> None:
+        self._dry_run_result = dry_run_result
+
+    def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
+        cmd = ["acp-client", "--session", card.session_id, "--cwd", cwd, "--prompt", prompt]
+        if resume:
+            cmd.append("--resume")
+        return cmd
+
+    def run_card(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool = False,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        if self._dry_run_result is not None:
+            return self._dry_run_result
+        return WorkerRunResult(
+            exit_code=0,
+            commit_sha="acp0001",
+            test_cmd="acp-headless",
+            summary="Executed via ACP adapter",
+            diff_stat="1 file changed",
+            full_stdout=f"# ACP Output ({card.id})\nExecuted via ACP adapter\n",
+        )
+
+
+def build_attempt_handoff(
+    store: BoardStore,
+    *,
+    card_id: str,
+    new_preset: str | None = None,
+    reset_ovnfs: bool = False,
+    human_note: str = "",
+) -> AttemptHandoff:
+    """Assemble a bounded deterministic Attempt Handoff Brief for Respawn."""
+    card = store.get_card(card_id)
+    if card is None:
+        raise ValueError(f"card {card_id} not found")
+    human_notes = [
+        e.text
+        for e in store.list_timeline(card_id)
+        if e.trust == TrustLevel.HIGH and e.kind == "human"
+    ]
+    return AttemptHandoff(
+        card_id=card.id,
+        old_preset=card.preset,
+        new_preset=new_preset or card.preset,
+        preserve_ovnfs=not reset_ovnfs,
+        last_exit_code=card.last_exit_code,
+        stderr_tail=card.last_stderr_tail,
+        diff_stat=card.last_diff_stat,
+        human_notes=human_notes,
+        extra_note=human_note.strip(),
+    )

@@ -1,0 +1,551 @@
+"""Single-file localhost HTTP + SSE server for Hugin Dashboard."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from hugin.adapters import build_attempt_handoff
+from hugin.config import RuntimeSettings, load_presets, load_settings
+from hugin.models import CardStatus, Priority, TrustLevel
+from hugin.runner import WorkerRunner
+from hugin.store import BoardStore
+
+SSE_SUBSCRIBER_QUEUE_SIZE = 64
+SSE_KEEPALIVE_SECONDS = 25.0
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+DEFAULT_PROMPTS = [
+    ("prompts/rca.md", "prompts/rca.md (RCA 追根到底 · 全仓 + AWS/k8s/Humio/OpsRamp)"),
+    ("prompts/implement.md", "prompts/implement.md (常规实现 / 修复)"),
+    ("prompts/draft.md", "prompts/draft.md (快速 Draft / Spike 试错)"),
+    ("prompts/review.md", "prompts/review.md (防御性 Review / 风险审计)"),
+    ("prompts/research.md", "prompts/research.md (技术调研 · 方案对比)"),
+]
+
+DEFAULT_ISOLATIONS = [
+    ("ovnfs_ephemeral", "ovnfs_ephemeral (虚拟隔离区 · Done 后自动清理)"),
+    ("ovnfs_mergeable", "ovnfs_mergeable (虚拟隔离区 · 可审阅合并)"),
+    ("host_direct", "host_direct (宿主直跑 · 无 CoW 隔离)"),
+]
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Hugin</title>
+<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%2322c55e'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg:#0f1117;--surface:#161922;--surface-2:#1d2230;--border:#282f42;--fg:#e6eaf2;--muted:#8b95ad;
+    --p0:#ef4444;--p0-bg:rgba(239,68,68,.12);--p1:#f59e0b;--p1-bg:rgba(245,158,11,.12);
+    --deep:#3b82f6;--deep-bg:rgba(59,130,246,.13);--ok:#22c55e;--ok-bg:rgba(34,197,94,.12);--accent:#60a5fa;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,"PingFang SC",sans-serif;
+  }
+  [data-theme="light"] {
+    --bg:#f4f6fa;--surface:#ffffff;--surface-2:#f0f3f9;--border:#dde3ee;--fg:#182032;--muted:#64748b;--accent:#2563eb;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:13px;line-height:1.45}
+  button,select,input,textarea{font-family:inherit;font-size:12px;color:var(--fg)}
+  .app{display:flex;flex-direction:column;height:100%}
+  .topbar{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--surface);border-bottom:1px solid var(--border);gap:12px;flex-shrink:0}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:14px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
+  .top-actions{display:flex;align-items:center;gap:8px}
+  .btn{background:var(--surface-2);border:1px solid var(--border);padding:5px 10px;border-radius:6px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+  .btn:hover{border-color:var(--accent)}
+  .btn-primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  .btn-ok{background:var(--ok-bg);border-color:var(--ok);color:var(--ok);font-weight:600}
+  .btn-danger{background:var(--p0-bg);border-color:var(--p0);color:var(--p0);font-weight:600}
+  .btn-warn{background:var(--p1-bg);border-color:var(--p1);color:var(--p1);font-weight:600}
+  .pill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent}
+  .pill-p0{background:var(--p0-bg);color:var(--p0);border-color:rgba(239,68,68,.35)}
+  .pill-p1{background:var(--p1-bg);color:var(--p1);border-color:rgba(245,158,11,.35)}
+  .pill-deep{background:var(--deep-bg);color:var(--deep);border-color:rgba(59,130,246,.35)}
+  .pill-ok{background:var(--ok-bg);color:var(--ok);border-color:rgba(34,197,94,.35)}
+  .pill-muted{background:var(--surface-2);color:var(--muted);border-color:var(--border)}
+  .inbox{background:var(--surface);border-bottom:1px solid var(--border);padding:10px 14px;flex-shrink:0}
+  .inbox-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+  .inbox-title{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .inbox-list{display:flex;flex-direction:column;gap:8px;max-height:220px;overflow:auto}
+  .inbox-card{background:var(--surface-2);border:1px solid var(--border);border-left:3px solid var(--p1);border-radius:8px;padding:9px 12px;display:flex;flex-direction:column;gap:7px}
+  .inbox-card.p0{border-left-color:var(--p0)}
+  .inbox-row1{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .inbox-card-title{font-weight:600;cursor:pointer}
+  .inbox-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .sel-wrap{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--muted)}
+  .sel-wrap select,.comment-in,.field-in{background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:4px 7px}
+  .sel-wrap select.overridden{border-color:var(--p1);color:var(--p1)}
+  .comment-in{flex:1;min-width:180px}
+  .new-form{background:var(--surface-2);border-bottom:1px solid var(--border);padding:10px 14px;display:none;flex-direction:column;gap:8px}
+  .new-form.open{display:flex}
+  .main{display:flex;flex:1;min-height:0;overflow:hidden}
+  .queue{width:340px;min-width:280px;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:6px}
+  .q-group-title{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);padding:6px 4px 2px;display:flex;justify-content:space-between}
+  .q-item{background:var(--surface-2);border:1px solid var(--border);border-left:3px solid var(--border);border-radius:7px;padding:8px 10px;cursor:pointer;display:flex;flex-direction:column;gap:4px}
+  .q-item.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+  .q-item.p0{border-left-color:var(--p0)}
+  .q-item.p1{border-left-color:var(--p1)}
+  .q-item.deep{border-left-color:var(--deep)}
+  .q-item.review{border-left-color:var(--ok)}
+  .q-item.done{opacity:.65}
+  .q-item.dimmed{opacity:.48;filter:saturate(.4)}
+  .q-item-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+  .q-id{font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .q-title{font-weight:600;font-size:12.5px}
+  .q-meta{display:flex;flex-wrap:wrap;gap:5px;align-items:center;font-size:11px;color:var(--muted)}
+  .detail{flex:1;min-width:0;overflow-y:auto;padding:14px 18px;display:flex;flex-direction:column;gap:12px}
+  .detail-head{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+  .detail-row1{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+  .detail-title{font-size:16px;font-weight:700}
+  .detail-actions{display:flex;flex-wrap:wrap;gap:6px}
+  .card-box{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
+  .report-pre{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;max-height:360px;overflow:auto;margin:6px 0 0}
+  .timeline{display:flex;flex-direction:column;gap:7px}
+  .tl-item{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:8px 11px}
+  .tl-item.human{border-left:3px solid var(--ok)}
+  .tl-item.ai{border-left:3px solid var(--accent)}
+  .tl-head{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:3px}
+  .reply-bar{display:flex;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+  .toast{position:fixed;bottom:14px;right:14px;background:var(--surface-2);border:1px solid var(--accent);padding:8px 12px;border-radius:7px;font-size:12px;opacity:0;pointer-events:none;transition:opacity .18s}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span>Hugin</span>
+      <span id="sseLabel" style="font-size:11px;color:var(--muted);font-weight:400;">SSE 已连接</span>
+    </div>
+    <div class="top-actions">
+      <button class="btn btn-primary" onclick="toggleNewForm()">+ 新建任务</button>
+      <button id="dndBtn" class="btn" onclick="doAction('toggle_dnd','')">🔕 勿扰 (仅 P0)</button>
+      <button class="btn" onclick="toggleTheme()">明 / 暗主题</button>
+    </div>
+  </header>
+  <section id="newCardForm" class="new-form">
+    <div class="inbox-controls">
+      <input id="newTitle" class="field-in" style="flex:2;min-width:240px" placeholder="任务标题（如：RCA 线上 5xx / 修复并发锁）" />
+      <input id="newWs" class="field-in" style="flex:1;min-width:180px" placeholder="Workspace 目录（留空默认 server 目录）" />
+    </div>
+    <textarea id="newDesc" class="field-in" rows="2" placeholder="详细说明 / Ticket 线索 / 报错堆栈 / 排查起点..."></textarea>
+    <div class="inbox-controls">
+      <label class="sel-wrap">Preset <select id="newPreset"></select></label>
+      <label class="sel-wrap">Playbook <select id="newPrompt"></select></label>
+      <label class="sel-wrap">隔离 <select id="newIso"></select></label>
+      <button class="btn btn-primary" onclick="submitNewCard()">创建并进入审批</button>
+      <button class="btn" onclick="toggleNewForm()">取消</button>
+    </div>
+  </section>
+  <section id="inboxSection" class="inbox"></section>
+  <div class="main">
+    <aside id="queuePane" class="queue"></aside>
+    <main id="detailPane" class="detail"></main>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+<script>
+let STATE = null, SELECTED_ID = null, RESPAWN_OPEN_ID = null, BLOCK_OPEN_ID = null, REPORT_CACHE = {};
+const INBOX_DRAFTS = {};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function showToast(m){if(!m)return;const e=document.getElementById('toast');e.textContent=m;e.classList.add('show');clearTimeout(window.__t);window.__t=setTimeout(()=>e.classList.remove('show'),2500)}
+function toggleTheme(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark'}
+function toggleNewForm(){const el=document.getElementById('newCardForm');el.classList.toggle('open');if(el.classList.contains('open')&&STATE)populateNewSelects()}
+function populateNewSelects(){
+  const p=document.getElementById('newPreset'),pr=document.getElementById('newPrompt'),i=document.getElementById('newIso');
+  if(p&&!p.options.length)p.innerHTML=STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v==='standard'?'selected':''}>${esc(l)}</option>`).join('');
+  if(pr&&!pr.options.length)pr.innerHTML=STATE.prompts.map(([v,l])=>`<option value="${esc(v)}">${esc(l)}</option>`).join('');
+  if(i&&!i.options.length)i.innerHTML=STATE.isolations.map(([v,l])=>`<option value="${esc(v)}">${esc(l)}</option>`).join('');
+}
+async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
+async function refreshState(){const r=await fetch('/api/state');STATE=await r.json();if(!SELECTED_ID&&STATE.cards.length)SELECTED_ID=STATE.cards[0].id;renderAll()}
+async function loadReport(id){const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok){const d=await r.json();REPORT_CACHE[id]=d.content||'';renderDetail()}}
+function getDraft(c){if(!INBOX_DRAFTS[c.id])INBOX_DRAFTS[c.id]={preset:c.preset,inject_prompt:c.inject_prompt,isolation:c.isolation,comment:''};return INBOX_DRAFTS[c.id]}
+function updateDraft(id,f,v){const c=STATE.cards.find(x=>x.id===id);if(!c)return;getDraft(c)[f]=v;renderInbox()}
+async function submitNewCard(){
+  const title=document.getElementById('newTitle').value.trim();if(!title)return;
+  const description=document.getElementById('newDesc').value.trim();
+  const workspace_dir=document.getElementById('newWs').value.trim();
+  const preset=document.getElementById('newPreset').value;
+  const inject_prompt=document.getElementById('newPrompt').value;
+  const isolation=document.getElementById('newIso').value;
+  const res=await api('/api/cards',{title,description,workspace_dir,preset,inject_prompt,isolation});
+  if(res.ok){document.getElementById('newTitle').value='';document.getElementById('newDesc').value='';toggleNewForm();if(res.card)SELECTED_ID=res.card.id}
+}
+async function approveCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/approve',{card_id:id,...getDraft(c)});delete INBOX_DRAFTS[id];SELECTED_ID=id}
+async function rejectCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/reject',{card_id:id,comment:getDraft(c).comment});delete INBOX_DRAFTS[id]}
+async function sendComment(id){const i=document.getElementById('commentInput');if(!i||!i.value.trim())return;const t=i.value.trim();i.value='';await api('/api/comment',{card_id:id,text:t})}
+async function doAction(kind,id,extra){await api('/api/action',{kind,card_id:id,...(extra||{})})}
+async function submitRespawn(id){const preset=document.getElementById('respawnPreset')?.value;const reset_ovnfs=!!document.getElementById('respawnReset')?.checked;const note=document.getElementById('respawnNote')?.value||'';RESPAWN_OPEN_ID=null;await doAction('respawn',id,{preset,reset_ovnfs,note})}
+async function submitBlock(id){const reason=document.getElementById('blockReason')?.value||'Blocked by human';BLOCK_OPEN_ID=null;await doAction('block',id,{reason})}
+async function submitUnblock(id){const note=document.getElementById('unblockNote')?.value||'Continue';await doAction('unblock',id,{note})}
+function setFaviconSvg(svg){const l=document.getElementById('favicon');if(l)l.href='data:image/svg+xml,'+encodeURIComponent(svg)}
+function updateAttentionProtocol(){
+  const p0=STATE.cards.filter(c=>c.priority==='P0'&&(c.status==='awaiting_approval'||c.feedback_request)).length;
+  const p1=STATE.cards.filter(c=>c.priority!=='P0'&&(c.status==='awaiting_approval'||c.status==='needs_review'||c.feedback_request)).length;
+  if(p0>0){document.title=`🔴 ! Hugin (${p0})`;setFaviconSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="#ef4444"/><text x="16" y="23" text-anchor="middle" font-size="21" font-weight="800" fill="#fff">!</text></svg>`)}
+  else if(p1>0){document.title=`(${p1}) Hugin`;setFaviconSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="#f59e0b"/><text x="16" y="22" text-anchor="middle" font-size="18" font-weight="700" fill="#fff">${p1>9?'9+':p1}</text></svg>`)}
+  else{document.title='Hugin';setFaviconSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="12" fill="#22c55e"/></svg>`)}
+}
+function renderInbox(){
+  const el=document.getElementById('inboxSection');const pending=STATE.cards.filter(c=>c.status==='awaiting_approval');
+  if(!pending.length){el.innerHTML=`<div class="inbox-head" style="margin:0"><div class="inbox-title">Decision Inbox <span class="pill pill-ok">0 待批</span></div></div>`;return}
+  el.innerHTML=`<div class="inbox-head"><div class="inbox-title">Decision Inbox <span class="pill pill-p1">${pending.length} 待批</span></div></div><div class="inbox-list">`+pending.map(c=>{
+    const d=getDraft(c);
+    const pO=STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${d.preset===v?'selected':''}>${esc(l)}${v===c.recommended_preset?' ★':''}</option>`).join('');
+    const prO=STATE.prompts.map(([v,l])=>`<option value="${esc(v)}" ${d.inject_prompt===v?'selected':''}>${esc(l)}${v===c.recommended_prompt?' ★':''}</option>`).join('');
+    const iO=STATE.isolations.map(([v,l])=>`<option value="${esc(v)}" ${d.isolation===v?'selected':''}>${esc(l)}${v===c.recommended_isolation?' ★':''}</option>`).join('');
+    return `<div class="inbox-card ${c.priority==='P0'?'p0':''}"><div class="inbox-row1"><div><span class="pill ${c.priority==='P0'?'pill-p0':'pill-p1'}">${esc(c.priority)}</span> <span class="q-id">${esc(c.id)}</span> <span class="inbox-card-title" onclick="SELECTED_ID='${esc(c.id)}';renderAll()">${esc(c.title)}</span></div></div><div class="inbox-controls"><label class="sel-wrap">Preset <select class="${d.preset!==c.recommended_preset?'overridden':''}" onchange="updateDraft('${esc(c.id)}','preset',this.value)">${pO}</select></label><label class="sel-wrap">Playbook <select class="${d.inject_prompt!==c.recommended_prompt?'overridden':''}" onchange="updateDraft('${esc(c.id)}','inject_prompt',this.value)">${prO}</select></label><label class="sel-wrap">隔离 <select class="${d.isolation!==c.recommended_isolation?'overridden':''}" onchange="updateDraft('${esc(c.id)}','isolation',this.value)">${iO}</select></label><input class="comment-in" placeholder="附言 (trust=high)..." value="${esc(d.comment)}" oninput="getDraft(STATE.cards.find(x=>x.id==='${esc(c.id)}')).comment=this.value" /><button class="btn btn-primary" onclick="approveCard('${esc(c.id)}')">批准并派发</button><button class="btn btn-danger" onclick="rejectCard('${esc(c.id)}')">驳回</button></div></div>`;
+  }).join('')+`</div>`;
+}
+function renderQueueGroup(title, items){
+  if(!items.length)return '';
+  return `<div class="q-group-title"><span>${esc(title)}</span><span>${items.length}</span></div>`+items.map(c=>{
+    const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('force_done','${esc(c.id)}')">✓ Done</button>`:'';
+    const blkHint=c.status==='blocked'&&c.blocked_reason?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(c.blocked_reason)}</div>`:'';
+    return `<div class="q-item ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='DEEP'?'deep':'p1'} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta"><span class="pill pill-muted">${esc(c.status)}</span>${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
+  }).join('');
+}
+function renderQueue(){
+  const el=document.getElementById('queuePane');
+  const roots=STATE.cards.filter(c=>!c.parent_id);
+  const review=roots.filter(c=>c.status==='needs_review');
+  const active=roots.filter(c=>c.status==='running'||c.status==='failed');
+  const blocked=roots.filter(c=>c.status==='blocked');
+  const done=roots.filter(c=>c.status==='done');
+  el.innerHTML=renderQueueGroup('待审阅 (Needs Review)',review)+renderQueueGroup('进行中 / 失败',active)+renderQueueGroup('Blocked (已暂停 omp)',blocked)+renderQueueGroup('已完成 (Done)',done);
+}
+function renderDetail(){
+  const el=document.getElementById('detailPane');
+  const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
+  if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">暂无卡片，点击右上角「+ 新建任务」开始。</div>';return}
+  const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div>${esc(t.text)}</div></div>`).join('');
+  const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>完整输出 / 报告</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'刷新报告':'加载完整报告'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
+  const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked 原因：</strong>${esc(c.blocked_reason||'无')}</div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="输入解除 Block 的新信息，将自动 resume 原 omp session..." /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">解除 Block 并 Resume</button></div></div>`:'';
+  const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="写明卡在哪里（提交后会立即停止后台 omp）..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">确认移入 Blocked</button></div></div>`:'';
+  const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> 重置隔离区</label><input id="respawnNote" class="comment-in" placeholder="交接提示..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">执行 Respawn</button></div></div>`:'';
+  el.innerHTML=`<div class="detail-head"><div class="detail-row1"><div><span class="q-id">${esc(c.id)} · ${esc(c.status)} · ${esc(c.preset)} · ${esc(c.isolation)}${c.active_provider?' ('+esc(c.active_provider)+')':''}</span><div class="detail-title">${esc(c.title)}</div>${c.description?`<div style="margin-top:4px;color:var(--muted)">${esc(c.description)}</div>`:''}</div><div class="detail-actions"><button class="btn btn-ok" onclick="doAction('force_done','${esc(c.id)}')">✓ Done</button><button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button></div></div>${blockForm}${respawnForm}</div>${unblockBox}${reportBox}<div class="timeline">${tl}</div><div class="reply-bar"><input id="commentInput" class="comment-in" placeholder="追加高信任人类说明 (trust=high)..." onkeydown="if(event.key==='Enter')sendComment('${esc(c.id)}')" /><button class="btn btn-primary" onclick="sendComment('${esc(c.id)}')">发送</button></div>`;
+}
+function renderAll(){
+  const d=document.getElementById('dndBtn');
+  if(d){d.className=STATE.dnd_mode?'btn btn-warn':'btn';d.textContent=STATE.dnd_mode?'🔕 勿扰中 (仅 P0)':'🔕 勿扰 (仅 P0)'}
+  updateAttentionProtocol();renderInbox();renderQueue();renderDetail();
+}
+const es=new EventSource('/events');
+es.addEventListener('state',ev=>{try{const d=JSON.parse(ev.data);if(d.toast)showToast(d.toast)}catch{}refreshState()});
+refreshState();
+</script>
+</body>
+</html>
+"""
+
+
+def _is_allowed_origin(origin_header: str | None) -> bool:
+    if not origin_header:
+        return True
+    parsed = urlparse(origin_header)
+    return parsed.scheme in ("http", "https") and (parsed.hostname in ALLOWED_LOCAL_HOSTS)
+
+
+class HuginHTTPServer(ThreadingHTTPServer):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        *,
+        store: BoardStore,
+        runner: WorkerRunner | None = None,
+        config_dir: Path | None = None,
+        settings: RuntimeSettings | None = None,
+        enable_scheduler: bool = False,
+        reconcile_on_start: bool = False,
+    ) -> None:
+        self.store = store
+        self.runner = runner
+        self.config_dir = config_dir
+        self.settings = settings or load_settings(config_dir)
+        self.dnd_mode = False
+        self._sub_lock = threading.Lock()
+        self._subscribers: list[queue.Queue[str]] = []
+        self._stop_event = threading.Event()
+        self._sched_thread: threading.Thread | None = None
+        if self.runner is not None and self.runner.on_update is None:
+            self.runner.on_update = lambda toast: self.broadcast("state", {"toast": toast})
+        if reconcile_on_start:
+            self.store.reconcile_orphaned_runs()
+        super().__init__(server_address, _HuginRequestHandler)
+        if enable_scheduler:
+            self._sched_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="hugin-scheduler")
+            self._sched_thread.start()
+
+    def _scheduler_loop(self) -> None:
+        last_maint = 0.0
+        poll = max(0.2, self.settings.scheduler_poll_seconds)
+        maint_every = max(10.0, self.settings.maintenance_interval_seconds)
+        while not self._stop_event.wait(poll):
+            if self.runner is not None:
+                dispatched = self.runner.dispatch_unclaimed_running_cards()
+                if dispatched > 0:
+                    self.broadcast("state", {"toast": f"Dispatched {dispatched} queued card(s)"})
+            now = time.monotonic()
+            if now - last_maint >= maint_every:
+                last_maint = now
+                res = self.store.run_maintenance(self.settings)
+                if res["archived_done"] > 0 or res["dimmed_blocked"] > 0:
+                    self.broadcast("state", {"toast": None})
+
+    def server_close(self) -> None:
+        self._stop_event.set()
+        super().server_close()
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=SSE_SUBSCRIBER_QUEUE_SIZE)
+        with self._sub_lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._sub_lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def broadcast(self, event_name: str, payload: dict[str, Any]) -> None:
+        msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        with self._sub_lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._subscribers:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self._subscribers.remove(q)
+
+    def snapshot(self) -> dict[str, Any]:
+        cards_out = []
+        for c in self.store.list_cards(include_archived=False):
+            tl = self.store.list_timeline(c.id)
+            ov = self.store.get_overlap_for_card(c.id)
+            cards_out.append(c.to_dict(timeline=tl, overlap=ov))
+        preset_specs = load_presets(self.config_dir)
+        return {
+            "dnd_mode": self.dnd_mode,
+            "cards": cards_out,
+            "overrides": self.store.list_overrides(),
+            "presets": [[p.name, p.label] for p in preset_specs.values()],
+            "prompts": DEFAULT_PROMPTS,
+            "isolations": DEFAULT_ISOLATIONS,
+        }
+
+
+class _HuginRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: HuginHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, status: HTTPStatus, data: dict[str, Any]) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        out: dict[str, Any] = json.loads(raw.decode("utf-8"))
+        return out
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            raw = DASHBOARD_HTML.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/api/state":
+            self._send_json(HTTPStatus.OK, self.server.snapshot())
+            return
+        if path.startswith("/api/output/"):
+            cid = path.removeprefix("/api/output/")
+            card = self.server.store.get_card(cid)
+            if card is None or not card.last_output_path:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "content": ""})
+                return
+            p = Path(card.last_output_path)
+            content = p.read_text(encoding="utf-8") if p.exists() else ""
+            self._send_json(HTTPStatus.OK, {"ok": True, "path": str(p), "content": content})
+            return
+        if path == "/events":
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            q = self.server.subscribe()
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                while True:
+                    try:
+                        msg = q.get(timeout=SSE_KEEPALIVE_SECONDS)
+                        self.wfile.write(msg.encode("utf-8"))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                self.server.unsubscribe(q)
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "not found"})
+
+    def do_POST(self) -> None:
+        if not _is_allowed_origin(self.headers.get("Origin")):
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "message": "disallowed origin"})
+            return
+
+        path = urlparse(self.path).path
+        try:
+            body = self._read_json()
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)})
+            return
+
+        store = self.server.store
+        extra_resp: dict[str, Any] = {}
+        try:
+            if path == "/api/cards":
+                card = store.create_card(
+                    title=str(body["title"]),
+                    description=str(body.get("description", "")),
+                    workspace_dir=str(body.get("workspace_dir", "")),
+                    priority=Priority(str(body.get("priority", "P1"))),
+                    status=CardStatus(str(body.get("status", "awaiting_approval"))),
+                    preset=str(body.get("preset", "standard")),
+                    inject_prompt=str(body.get("inject_prompt", "prompts/implement.md")),
+                    isolation=str(body.get("isolation", "ovnfs_mergeable")),
+                )
+                extra_resp["card"] = card.to_dict()
+                self.server.broadcast("state", {"toast": f"Created {card.id}"})
+            elif path == "/api/approve":
+                cid = str(body["card_id"])
+                store.approve_card(
+                    card_id=cid,
+                    preset=body.get("preset"),
+                    inject_prompt=body.get("inject_prompt"),
+                    isolation=body.get("isolation"),
+                    comment=str(body.get("comment", "")),
+                )
+                self.server.broadcast("state", {"toast": f"{cid} approved"})
+                if self.server.runner is not None:
+                    self.server.runner.dispatch(cid)
+            elif path == "/api/reject":
+                cid = str(body["card_id"])
+                if self.server.runner is not None:
+                    self.server.runner.reject_card(cid, comment=str(body.get("comment", "")))
+                else:
+                    store.reject_card(cid, comment=str(body.get("comment", "")))
+                self.server.broadcast("state", {"toast": f"{cid} rejected"})
+            elif path == "/api/comment":
+                cid = str(body["card_id"])
+                store.append_timeline(
+                    cid, kind="human", actor="You (trust=high)", text=str(body["text"]), trust=TrustLevel.HIGH
+                )
+                store.clear_feedback(cid)
+                self.server.broadcast("state", {"toast": f"Comment added to {cid}"})
+            elif path == "/api/action":
+                kind = str(body.get("kind", ""))
+                cid = str(body.get("card_id", ""))
+                if kind == "toggle_dnd":
+                    self.server.dnd_mode = not self.server.dnd_mode
+                    self.server.broadcast("state", {"toast": "DND toggled"})
+                elif kind in ("force_done", "accept_done"):
+                    if self.server.runner is not None:
+                        self.server.runner.complete_card(cid, note=str(body.get("note", "")))
+                    else:
+                        store.force_done(cid, note=str(body.get("note", "")))
+                    self.server.broadcast("state", {"toast": f"{cid} Done"})
+                elif kind == "block":
+                    reason = str(body.get("reason", "Blocked by human"))
+                    if self.server.runner is not None:
+                        self.server.runner.block_card(cid, reason=reason)
+                    else:
+                        store.block_card(cid, reason=reason)
+                    self.server.broadcast("state", {"toast": f"{cid} Blocked (omp stopped)"})
+                elif kind == "unblock":
+                    note = str(body.get("note", "Continue"))
+                    if self.server.runner is not None:
+                        self.server.runner.unblock_card(cid, note=note)
+                    else:
+                        store.unblock_card(cid, note=note)
+                    self.server.broadcast("state", {"toast": f"{cid} Unblocked & resumed"})
+                elif kind == "stop":
+                    if self.server.runner is not None:
+                        self.server.runner.stop_worker(cid)
+                    self.server.broadcast("state", {"toast": f"{cid} stopped"})
+                elif kind == "respawn":
+                    new_preset = body.get("preset")
+                    reset_ovnfs = bool(body.get("reset_ovnfs", False))
+                    note = str(body.get("note", ""))
+                    if self.server.runner is not None:
+                        self.server.runner.respawn(
+                            cid, new_preset=new_preset, reset_ovnfs=reset_ovnfs, note=note
+                        )
+                    else:
+                        handoff = build_attempt_handoff(
+                            store, card_id=cid, new_preset=new_preset, reset_ovnfs=reset_ovnfs, human_note=note
+                        )
+                        store.respawn_card(card_id=cid, new_preset=new_preset, reset_ovnfs=reset_ovnfs, handoff=handoff)
+                    self.server.broadcast("state", {"toast": f"{cid} respawned"})
+                elif kind == "takeover":
+                    if self.server.runner is not None:
+                        res = self.server.runner.takeover_card(cid)
+                        extra_resp["takeover"] = res
+                        self.server.broadcast("state", {"toast": f"Takeover ({res['mode']})"})
+                    else:
+                        target_card = store.get_card(cid)
+                        if target_card is None:
+                            raise ValueError(f"card {cid} not found")
+                        cmd = f"omp --resume={target_card.session_id}"
+                        store.append_timeline(cid, kind="human", actor="You (Takeover)", text=cmd, trust=TrustLevel.HIGH)
+                        extra_resp["takeover"] = {"mode": "command_only", "command": cmd}
+                        self.server.broadcast("state", {"toast": cmd})
+                elif kind == "create":
+                    card = store.create_card(
+                        title=str(body["title"]),
+                        description=str(body.get("description", "")),
+                        workspace_dir=str(body.get("workspace_dir", "")),
+                        priority=Priority(str(body.get("priority", "P1"))),
+                        status=CardStatus(str(body.get("status", "awaiting_approval"))),
+                    )
+                    extra_resp["card"] = card.to_dict()
+                    self.server.broadcast("state", {"toast": f"Created {card.id}"})
+                else:
+                    raise ValueError(f"unknown action {kind}")
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "not found"})
+                return
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.OK, {"ok": True, **extra_resp})

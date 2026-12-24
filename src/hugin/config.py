@@ -1,0 +1,204 @@
+"""Declarative config loader for Hugin (~/.config/hugin/ with repo config/defaults/ fallback)."""
+
+from __future__ import annotations
+
+import shutil
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from hugin.router import RoutesConfig, load_routes_toml
+
+
+@dataclass(slots=True)
+class RuntimeSettings:
+    """All operational parameters loaded from hugin.toml (zero magic numbers in code)."""
+
+    done_archive_after_hours: float = 72.0
+    blocked_dim_after_hours: float = 48.0
+    scheduler_poll_seconds: float = 1.0
+    maintenance_interval_seconds: float = 300.0
+    graceful_stop_seconds: float = 5.0
+    summary_preview_chars: int = 240
+    stderr_tail_lines: int = 40
+    human_notes_context_limit: int = 5
+
+
+@dataclass(slots=True)
+class PresetSpec:
+    name: str
+    label: str
+    harness: str
+    default_model: str
+    smol_model: str
+    slow_model: str
+    plan_model: str
+
+
+@dataclass(slots=True)
+class WorkspaceProviderSpec:
+    name: str
+    kind: str  # "ovnfs" | "git_worktree" | "direct" | "command"
+    binary: str = ""
+    label: str = ""
+    create_cmd: list[str] = field(default_factory=list)
+    diff_cmd: list[str] = field(default_factory=list)
+    remove_cmd: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class WorkspacesConfig:
+    fallback_order: list[str]
+    providers: dict[str, WorkspaceProviderSpec]
+
+
+def default_config_dir() -> Path:
+    return Path.home() / ".config" / "hugin"
+
+
+def repo_defaults_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "config" / "defaults"
+
+
+def init_user_config(config_dir: Path | None = None, *, overwrite: bool = False) -> list[Path]:
+    """Copy default config files and prompts into ~/.config/hugin/."""
+    dst = config_dir or default_config_dir()
+    src = repo_defaults_dir()
+    dst.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for path in sorted(src.rglob("*")):
+        if path.is_dir():
+            continue
+        rel = path.relative_to(src)
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if overwrite or not target.exists():
+            shutil.copy2(path, target)
+            copied.append(target)
+    return copied
+
+
+def _resolve_file(rel_path: str, config_dir: Path | None) -> Path | None:
+    if config_dir is not None:
+        candidate = config_dir / rel_path
+        if candidate.exists():
+            return candidate
+    user_candidate = default_config_dir() / rel_path
+    if user_candidate.exists():
+        return user_candidate
+    repo_candidate = repo_defaults_dir() / rel_path
+    if repo_candidate.exists():
+        return repo_candidate
+    return None
+
+
+def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
+    defaults = RuntimeSettings()
+    path = _resolve_file("hugin.toml", config_dir)
+    if path is None:
+        return defaults
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    return RuntimeSettings(
+        done_archive_after_hours=float(raw.get("done_archive_after_hours", defaults.done_archive_after_hours)),
+        blocked_dim_after_hours=float(raw.get("blocked_dim_after_hours", defaults.blocked_dim_after_hours)),
+        scheduler_poll_seconds=float(raw.get("scheduler_poll_seconds", defaults.scheduler_poll_seconds)),
+        maintenance_interval_seconds=float(
+            raw.get("maintenance_interval_seconds", defaults.maintenance_interval_seconds)
+        ),
+        graceful_stop_seconds=float(raw.get("graceful_stop_seconds", defaults.graceful_stop_seconds)),
+        summary_preview_chars=int(raw.get("summary_preview_chars", defaults.summary_preview_chars)),
+        stderr_tail_lines=int(raw.get("stderr_tail_lines", defaults.stderr_tail_lines)),
+        human_notes_context_limit=int(raw.get("human_notes_context_limit", defaults.human_notes_context_limit)),
+    )
+
+
+def load_workspaces_config(config_dir: Path | None = None) -> WorkspacesConfig:
+    path = _resolve_file("workspaces.toml", config_dir)
+    if path is None:
+        return WorkspacesConfig(
+            fallback_order=["ovnfs", "git_worktree", "direct"],
+            providers={
+                "ovnfs": WorkspaceProviderSpec(name="ovnfs", kind="ovnfs", binary="ovnfs", label="ovnfs (CoW)"),
+                "git_worktree": WorkspaceProviderSpec(
+                    name="git_worktree", kind="git_worktree", binary="git", label="git worktree"
+                ),
+                "direct": WorkspaceProviderSpec(name="direct", kind="direct", binary="", label="direct (no CoW)"),
+            },
+        )
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    order = [str(x) for x in raw.get("fallback_order", ["ovnfs", "git_worktree", "direct"])]
+    providers: dict[str, WorkspaceProviderSpec] = {}
+    for name, body in raw.get("providers", {}).items():
+        providers[str(name)] = WorkspaceProviderSpec(
+            name=str(name),
+            kind=str(body.get("kind", name)),
+            binary=str(body.get("binary", "")),
+            label=str(body.get("label", name)),
+            create_cmd=[str(x) for x in body.get("create_cmd", [])],
+            diff_cmd=[str(x) for x in body.get("diff_cmd", [])],
+            remove_cmd=[str(x) for x in body.get("remove_cmd", [])],
+        )
+    if "direct" not in providers:
+        providers["direct"] = WorkspaceProviderSpec(name="direct", kind="direct", label="direct (no CoW)")
+    return WorkspacesConfig(fallback_order=order, providers=providers)
+
+
+def load_presets(config_dir: Path | None = None) -> dict[str, PresetSpec]:
+    path = _resolve_file("presets.toml", config_dir)
+    if path is None:
+        return {
+            "cheap": PresetSpec(
+                name="cheap",
+                label="cheap (mai-2-flash)",
+                harness="omp",
+                default_model="github-copilot/mai-code-2-flash",
+                smol_model="github-copilot/mai-code-2-flash",
+                slow_model="github-copilot/claude-sonnet-5.6",
+                plan_model="github-copilot/gemini-helium",
+            ),
+            "standard": PresetSpec(
+                name="standard",
+                label="standard (sonnet-5.6)",
+                harness="omp",
+                default_model="github-copilot/claude-sonnet-5.6",
+                smol_model="github-copilot/mai-code-2-flash",
+                slow_model="github-copilot/gpt-6.2",
+                plan_model="github-copilot/gemini-4-neon-1m",
+            ),
+            "deep": PresetSpec(
+                name="deep",
+                label="deep (neon-1m + opus-5.6)",
+                harness="omp",
+                default_model="github-copilot/gemini-4-neon-1m",
+                smol_model="github-copilot/mai-code-2-flash",
+                slow_model="github-copilot/claude-opus-5.6-1m",
+                plan_model="github-copilot/gemini-4-neon-1m",
+            ),
+        }
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    out: dict[str, PresetSpec] = {}
+    for name, body in raw.get("presets", {}).items():
+        out[str(name)] = PresetSpec(
+            name=str(name),
+            label=str(body.get("label", name)),
+            harness=str(body.get("harness", "omp")),
+            default_model=str(body.get("default_model", "@default")),
+            smol_model=str(body.get("smol_model", "@smol")),
+            slow_model=str(body.get("slow_model", "@slow")),
+            plan_model=str(body.get("plan_model", "@plan")),
+        )
+    return out
+
+
+def load_prompt_text(prompt_rel_path: str, config_dir: Path | None = None) -> str:
+    path = _resolve_file(prompt_rel_path, config_dir)
+    if path is None:
+        return ""
+    return path.read_text(encoding="utf-8").strip()
+
+
+def load_routes(config_dir: Path | None = None) -> RoutesConfig:
+    path = _resolve_file("routes.toml", config_dir)
+    if path is None:
+        return load_routes_toml(repo_defaults_dir() / "routes.toml")
+    return load_routes_toml(path)

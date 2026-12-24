@@ -1,0 +1,185 @@
+"""Core domain models for Hugin."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+
+class Priority(StrEnum):
+    P0 = "P0"
+    P1 = "P1"
+    P2 = "P2"
+    P3 = "P3"
+    DEEP = "DEEP"
+
+
+class CardStatus(StrEnum):
+    AWAITING_APPROVAL = "awaiting_approval"
+    RUNNING = "running"
+    NEEDS_REVIEW = "needs_review"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+    DONE = "done"
+    ARCHIVED = "archived"
+
+
+class TrustLevel(StrEnum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+@dataclass(slots=True)
+class TimelineEntry:
+    id: int
+    card_id: str
+    ts: float
+    kind: str
+    actor: str
+    text: str
+    trust: TrustLevel = TrustLevel.MEDIUM
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "card_id": self.card_id,
+            "ts": self.ts,
+            "kind": self.kind,
+            "actor": self.actor,
+            "text": self.text,
+            "trust": self.trust.value,
+        }
+
+
+@dataclass(slots=True)
+class Evidence:
+    commit_sha: str
+    test_cmd: str
+    exit_code: int
+    summary: str
+    diff_stat: str = ""
+    diff_text: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "commit_sha": self.commit_sha,
+            "test_cmd": self.test_cmd,
+            "exit_code": self.exit_code,
+            "summary": self.summary,
+            "diff_stat": self.diff_stat,
+            "diff": self.diff_text or self.diff_stat,
+        }
+
+
+@dataclass(slots=True)
+class AttemptHandoff:
+    card_id: str
+    old_preset: str
+    new_preset: str
+    preserve_ovnfs: bool
+    last_exit_code: int | None
+    stderr_tail: str
+    diff_stat: str
+    human_notes: list[str] = field(default_factory=list)
+    extra_note: str = ""
+
+    def render_prompt(self) -> str:
+        """Render a bounded <=500-token deterministic Attempt Handoff Brief."""
+        ovnfs_mode = (
+            "PRESERVED (continue from current ovnfs checkout state)"
+            if self.preserve_ovnfs
+            else "RESET (clean ovnfs checkout; previous failed diff archived below)"
+        )
+        lines = [
+            f"# Attempt Handoff Brief ({self.card_id})",
+            f"- Preset: {self.old_preset} -> {self.new_preset}",
+            f"- Isolation ovnfs: {ovnfs_mode}",
+            f"- Last exit_code: {self.last_exit_code if self.last_exit_code is not None else 'n/a'}",
+        ]
+        if self.diff_stat:
+            lines.append(f"- Diff stat: {self.diff_stat[:300]}")
+        if self.stderr_tail:
+            lines.append(f"- Last stderr tail:\n{self.stderr_tail[-600:]}")
+        if self.human_notes:
+            lines.append("- Human high-trust constraints:")
+            for n in self.human_notes[-5:]:
+                lines.append(f"  * {n[:200]}")
+        if self.extra_note:
+            lines.append(f"- Respawn instruction: {self.extra_note[:240]}")
+        return "\n".join(lines)
+
+
+@dataclass(slots=True)
+class Card:
+    id: str
+    title: str
+    priority: Priority
+    lane: str
+    status: CardStatus
+    parent_id: str | None
+    depends_on_id: str | None
+    dimmed: bool
+    preset: str
+    recommended_preset: str
+    inject_prompt: str
+    recommended_prompt: str
+    isolation: str
+    recommended_isolation: str
+    route_matched: str
+    origin: str
+    trust: TrustLevel
+    version: int
+    created_at: float
+    updated_at: float
+    status_changed_at: float
+    approved_sha: str | None = None
+    session_id: str = ""
+    evidence: Evidence | None = None
+    feedback_question: str | None = None
+    last_exit_code: int | None = None
+    last_stderr_tail: str = ""
+    last_diff_stat: str = ""
+    description: str = ""
+    workspace_dir: str = ""
+    blocked_reason: str = ""
+    last_output_path: str = ""
+    active_checkout_path: str = ""
+    active_provider: str = ""
+
+    def to_dict(self, timeline: list[TimelineEntry] | None = None, overlap: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "description": self.description,
+            "workspace_dir": self.workspace_dir,
+            "blocked_reason": self.blocked_reason,
+            "last_output_path": self.last_output_path,
+            "active_checkout_path": self.active_checkout_path,
+            "active_provider": self.active_provider,
+            "priority": self.priority.value,
+            "lane": self.lane,
+            "status": self.status.value,
+            "parent_id": self.parent_id,
+            "depends_on": self.depends_on_id,
+            "dimmed": self.dimmed,
+            "preset": self.preset,
+            "recommended_preset": self.recommended_preset,
+            "inject_prompt": self.inject_prompt,
+            "recommended_prompt": self.recommended_prompt,
+            "isolation": self.isolation,
+            "recommended_isolation": self.recommended_isolation,
+            "route_matched": self.route_matched,
+            "origin": self.origin,
+            "trust": self.trust.value,
+            "version": self.version,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "approved_sha": self.approved_sha,
+            "session_id": self.session_id,
+            "evidence": self.evidence.to_dict() if self.evidence else None,
+            "feedback_request": {"question": self.feedback_question, "options": []} if self.feedback_question else None,
+            "overlap": overlap,
+            "timeline": [e.to_dict() for e in (timeline or [])],
+        }

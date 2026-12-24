@@ -1,0 +1,19 @@
+# Hugin Runtime Settings (no unexplained magic numbers in code)
+
+# Auto-archive Done cards after this many hours (default: 72h = 3 days)
+done_archive_after_hours = 72.0
+
+# Dim stale Blocked cards after this many hours (Blocked cards are NEVER auto-deleted)
+blocked_dim_after_hours = 48.0
+
+# Server-side scheduler & maintenance poll interval in seconds
+scheduler_poll_seconds = 1.0
+maintenance_interval_seconds = 300.0
+
+# Graceful SIGTERM wait window before SIGKILL when stopping a headless worker
+graceful_stop_seconds = 5.0
+
+# Preview sizing (full stdout/stderr is ALWAYS persisted to disk without truncation)
+summary_preview_chars = 240
+stderr_tail_lines = 40
+human_notes_context_limit = 5

@@ -1,0 +1,31 @@
+# Hugin Orthogonal 3-Probe Routing Table
+# Probes: complexity (cost tier), playbook (inject_prompt), mutability (ephemeral vs mergeable ovnfs)
+# Any probe confidence below `confidence_threshold` fails closed to `approval = "human"`.
+confidence_threshold = 0.65
+
+[complexity_to_preset]
+simple = "cheap"
+standard = "standard"
+complex = "deep"
+
+[playbook_to_prompt]
+rca = "prompts/rca.md"
+implement = "prompts/implement.md"
+draft = "prompts/draft.md"
+review = "prompts/review.md"
+research = "prompts/research.md"
+
+[mutability_to_isolation]
+ephemeral = "ovnfs_ephemeral"
+mergeable = "ovnfs_mergeable"
+
+[mutability_to_approval]
+ephemeral = "auto"
+mergeable = "human"
+
+[fallback]
+name = "fallback-human"
+preset = "standard"
+inject_prompt = "prompts/implement.md"
+isolation = "ovnfs_mergeable"
+approval = "human"
