@@ -1,0 +1,90 @@
+"""E2E: run the dashboard's own script under Node and inspect the rendered card detail."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from hugin.server import DASHBOARD_HTML
+
+NODE_TIMEOUT_SECONDS = 20
+
+# Just enough DOM for the dashboard script: elements are plain bags of properties.
+_HARNESS = """
+const elements = {};
+const element = () => ({innerHTML: '', classList: {add() {}, remove() {}}, contains: () => false, dataset: {}});
+globalThis.document = {getElementById: id => elements[id] ??= element(), activeElement: null, documentElement: element()};
+globalThis.EventSource = class { addEventListener() {} };
+globalThis.setInterval = () => 0;
+const INPUT = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+globalThis.fetch = async url => ({ok: true, json: async () => url === '/api/state' ? INPUT.state : INPUT.report});
+const settle = () => new Promise(resolve => setImmediate(resolve));
+"""
+
+_SCENARIO = """
+(async () => {
+  await settle();
+  const detail = () => elements.detailPane.innerHTML;
+  const collapsed = detail();
+  toggleReport('HUG-1');
+  await settle();
+  const expanded = detail();
+  toggleRawReport('HUG-1');
+  process.stdout.write(JSON.stringify({collapsed, expanded, raw: detail()}));
+})();
+"""
+
+
+def test_e2e_report_is_shown_once_collapsed_expanded_and_raw(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard script")
+    script = DASHBOARD_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    runner = tmp_path / "dashboard.js"
+    runner.write_text(_HARNESS + script + _SCENARIO, encoding="utf-8")
+    card = {
+        "id": "HUG-1",
+        "title": "Review me",
+        "priority": "P1",
+        "status": "needs_review",
+        "preset": "standard",
+        "isolation": "ovnfs_mergeable",
+        "updated_at": 1.0,
+        "last_output_path": "/logs/HUG-1/1.md",
+        "timeline": [{"actor": "Worker Output", "kind": "ai", "trust": "medium", "text": "Ready for review: ok"}],
+        "result": {
+            "failed": False,
+            "exit_code": 0,
+            "commit_sha": "abc1234",
+            "test_cmd": "pytest -q",
+            "summary": "SUMMARY-LINE",
+            "diff_stat": "1 file changed",
+        },
+    }
+    state = {"cards": [card], "presets": [], "prompts": [], "isolations": [], "dnd_mode": False}
+    report = {"ok": True, "content": "# RAW-MARKER", "html": "<h1>RENDERED-MARKER</h1>"}
+
+    proc = subprocess.run(
+        [node, str(runner)],
+        input=json.dumps({"state": state, "report": report}),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=NODE_TIMEOUT_SECONDS,
+    )
+    out = json.loads(proc.stdout)
+
+    for gate in ("SUMMARY-LINE", "exit 0", "abc1234", "pytest -q", "1 file changed"):
+        assert gate in out["collapsed"]
+    assert "MARKER" not in out["collapsed"]
+    assert out["expanded"].count("RENDERED-MARKER") == 1
+    assert "RAW-MARKER" not in out["expanded"]
+    assert out["raw"].count("RAW-MARKER") == 1
+    assert "RENDERED-MARKER" not in out["raw"]
+    # The result sits above the timeline, and the timeline never embeds the report.
+    timeline = out["expanded"].split('class="timeline"', 1)[1]
+    assert "MARKER" not in timeline and "Ready for review: ok" in timeline
