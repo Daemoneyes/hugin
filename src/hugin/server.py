@@ -159,7 +159,9 @@ function priorityClass(p){return p==='P0'?'pill-p0':p==='P1'?'pill-p1':p==='P2'?
 function priorityBadge(p){return `<span class="pill ${priorityClass(p)}">${esc(p)}</span>`}
 async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
 async function refreshState(){const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw new Error(`State refresh failed (${r.status})`);STATE=await r.json();if(!SELECTED_ID&&STATE.cards.length)SELECTED_ID=STATE.cards[0].id;renderAll()}
-async function loadReport(id){const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok){const d=await r.json();REPORT_CACHE[id]=d.content||'';renderDetail()}}
+const REPORT_OPEN={};
+async function loadReport(id){const r=await fetch('/api/output/'+encodeURIComponent(id));if(r.ok){const d=await r.json();REPORT_CACHE[id]=d.content||'';REPORT_OPEN[id]=true;renderDetail()}}
+async function toggleOutputReport(id){if(REPORT_OPEN[id]){REPORT_OPEN[id]=false;renderDetail();return}await loadReport(id)}
 function getDraft(c){if(!INBOX_DRAFTS[c.id])INBOX_DRAFTS[c.id]={preset:c.preset,inject_prompt:c.inject_prompt,isolation:c.isolation,comment:''};return INBOX_DRAFTS[c.id]}
 function updateDraft(id,f,v){const c=STATE.cards.find(x=>x.id===id);if(!c)return;getDraft(c)[f]=v;renderInbox()}
 async function approveCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/approve',{card_id:id,...getDraft(c)});delete INBOX_DRAFTS[id];SELECTED_ID=id}
@@ -238,8 +240,15 @@ function renderDetail(){
   const savedInput=(prevActive&&el.contains(prevActive)&&prevActive.id&&(prevActive.tagName==='INPUT'||prevActive.tagName==='TEXTAREA'))?{id:prevActive.id,value:prevActive.value,start:prevActive.selectionStart,end:prevActive.selectionEnd}:null;
   const c=STATE.cards.find(x=>x.id===SELECTED_ID)||STATE.cards[0];
   if(!c){el.innerHTML='<div style="padding:24px;color:var(--muted)">No cards.</div>';return}
-  const tl=(c.timeline||[]).map(t=>`<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div>${esc(t.text)}</div></div>`).join('');
-  const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Full output / report</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'Refresh report':'Load full report'}</button></div>${REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
+  const tl=(c.timeline||[]).map(t=>{
+    const isOutput=c.last_output_path&&t.actor==='Worker Output';
+    if(isOutput){
+      const open=!!REPORT_OPEN[c.id]&&REPORT_CACHE[c.id]!==undefined;
+      return `<div class="tl-item ${esc(t.kind)}" style="cursor:pointer" onclick="toggleOutputReport('${esc(c.id)}')"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)} · ${open?'Hide report ▾':'Click to expand full report ▸'}</span></div><div style="white-space:pre-wrap">${esc(t.text)}</div>${open?`<pre class="report-pre" onclick="event.stopPropagation()">${esc(REPORT_CACHE[c.id])}</pre>`:''}</div>`;
+    }
+    return `<div class="tl-item ${esc(t.kind)}"><div class="tl-head"><strong>${esc(t.actor)}</strong><span>trust=${esc(t.trust)}</span></div><div style="white-space:pre-wrap">${esc(t.text)}</div></div>`;
+  }).join('');
+  const reportBox=c.last_output_path?`<div class="card-box"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Full output / report</strong><button class="btn" onclick="loadReport('${esc(c.id)}')">${REPORT_CACHE[c.id]!==undefined?'Refresh report':'Load full report'}</button></div>${REPORT_OPEN[c.id]&&REPORT_CACHE[c.id]!==undefined?`<pre class="report-pre">${esc(REPORT_CACHE[c.id])}</pre>`:`<div class="q-meta" style="margin-top:4px">${esc(c.last_output_path)}</div>`}</div>`:'';
   const unblockBox=c.status==='blocked'?`<div class="card-box" style="border-left:3px solid var(--p1)"><div><strong>⏸ Blocked reason:</strong> <span style="white-space:pre-wrap">${esc(blockedWhy(c)||'None')}</span></div><div class="inbox-controls" style="margin-top:8px"><input id="unblockNote" class="comment-in" placeholder="${c.feedback_request?'Answer the question to resume the worker...':'Enter new information to unblock and resume the original OMP session...'}" onkeydown="if(event.key==='Enter')submitUnblock('${esc(c.id)}')" /><button class="btn btn-primary" onclick="submitUnblock('${esc(c.id)}')">Unblock &amp; Resume</button></div></div>`:'';
   const blockForm=BLOCK_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--p1)"><div class="inbox-controls"><input id="blockReason" class="comment-in" placeholder="Explain where the card is blocked (this will stop the background OMP worker)..." /><button class="btn btn-warn" onclick="submitBlock('${esc(c.id)}')">Confirm Blocked</button></div></div>`:'';
   const respawnForm=RESPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><label class="sel-wrap">Preset <select id="respawnPreset">${STATE.presets.map(([v,l])=>`<option value="${esc(v)}" ${v===c.preset?'selected':''}>${esc(l)}</option>`).join('')}</select></label><label class="sel-wrap"><input id="respawnReset" type="checkbox" /> Reset isolation</label><input id="respawnNote" class="comment-in" placeholder="Handoff note..." /><button class="btn btn-primary" onclick="submitRespawn('${esc(c.id)}')">Respawn</button></div></div>`:'';
