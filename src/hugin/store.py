@@ -707,6 +707,8 @@ class BoardStore:
             )
             merging = card.status in MERGE_STATUSES
             passed = exit_code == 0 and bool(commit_sha.strip()) and not card.awaiting_decision and not merging
+            previous_commit_sha = card.evidence.commit_sha if card.evidence is not None else ""
+            unchanged_commit_sha = bool(commit_sha.strip()) and commit_sha == previous_commit_sha
             new_status = CardStatus.DONE if passed else card.status
             self._conn.execute(
                 """
@@ -737,6 +739,18 @@ class BoardStore:
                 "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
                 (card_id, now, "ai", "Verifier Gate", f"Evidence {verdict}: {summary}", TrustLevel.MEDIUM.value),
             )
+            if unchanged_commit_sha:
+                self._conn.execute(
+                    "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        card_id,
+                        now,
+                        "system",
+                        "Verifier Gate",
+                        f"Unchanged commit_sha re-submitted ({commit_sha})",
+                        TrustLevel.MEDIUM.value,
+                    ),
+                )
             if passed:
                 self._conn.execute("DELETE FROM active_paths WHERE card_id = ?", (card_id,))
                 self._unlock_dependents(card_id)

@@ -143,6 +143,16 @@ def when_running_card(ctx: BddCtx, card_id: str) -> None:
     ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING)
 
 
+@when(parsers.parse('an AI worker submits passing evidence at commit_sha "{sha}" for "{card_id}"'))
+def when_passing_evidence_sha(ctx: BddCtx, sha: str, card_id: str) -> None:
+    ctx.store.submit_evidence(
+        card_id=card_id,
+        commit_sha=sha,
+        test_cmd="pytest -q",
+        exit_code=0,
+        summary="green",
+    )
+
 @when(parsers.parse('an AI worker submits failing evidence with exit code {code:d} for "{card_id}"'))
 def when_failing_evidence(ctx: BddCtx, code: int, card_id: str) -> None:
     ctx.store.submit_evidence(

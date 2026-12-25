@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from hugin.models import CardStatus, TrustLevel
+from hugin.models import AttemptHandoff, CardStatus, TrustLevel
 from hugin.server import DASHBOARD_HTML
 from hugin.store import BoardStore, CasConflictError, SimulatedClock
 
@@ -21,6 +21,57 @@ def test_cas_prevents_silent_overwrite_on_concurrent_update(tmp_path: Path) -> N
 
     with pytest.raises(CasConflictError):
         store.update_status("HUG-10", CardStatus.RUNNING, expected_version=1)
+
+
+def test_attempt_handoff_preserves_extra_note_and_previous_commit(tmp_path: Path) -> None:
+    handoff_600 = AttemptHandoff(
+        card_id="HUG-1",
+        old_preset="standard",
+        new_preset="deep",
+        preserve_ovnfs=True,
+        last_exit_code=1,
+        stderr_tail="",
+        diff_stat="",
+        extra_note="x" * 600,
+        prev_commit_sha="abc123",
+    )
+    text = handoff_600.render_prompt()
+    assert "x" * 600 in text
+    assert "Previous evidence commit: abc123" in text
+
+    handoff_long = AttemptHandoff(
+        card_id="HUG-1",
+        old_preset="standard",
+        new_preset="deep",
+        preserve_ovnfs=True,
+        last_exit_code=1,
+        stderr_tail="",
+        diff_stat="",
+        extra_note="y" * 2001,
+    )
+    assert "[truncated]" in handoff_long.render_prompt()
+
+
+def test_unchanged_commit_sha_records_warning(tmp_path: Path) -> None:
+    store = BoardStore(tmp_path / "hugin.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-UNCHANGED", title="Same SHA", status=CardStatus.RUNNING)
+    store.submit_evidence(
+        card_id="HUG-UNCHANGED",
+        commit_sha="abc123",
+        test_cmd="pytest -q",
+        exit_code=0,
+        summary="passed",
+    )
+    store.submit_evidence(
+        card_id="HUG-UNCHANGED",
+        commit_sha="abc123",
+        test_cmd="pytest -q",
+        exit_code=0,
+        summary="passed again",
+    )
+
+    entries = store.list_timeline("HUG-UNCHANGED")
+    assert any("Unchanged commit_sha re-submitted (abc123)" in entry.text for entry in entries)
 
 
 def test_evidence_gate_rejects_nonzero_exit_and_accepts_zero(tmp_path: Path) -> None:
