@@ -329,4 +329,5 @@ def build_attempt_handoff(
         diff_stat=card.last_diff_stat,
         human_notes=human_notes,
         extra_note=human_note.strip(),
+        prev_commit_sha=card.evidence.commit_sha if card.evidence is not None else "",
     )

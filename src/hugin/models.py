@@ -131,6 +131,9 @@ class MergeConflict:
     markers: bool = False
 
 
+ATTEMPT_HANDOFF_EXTRA_NOTE_LIMIT = 2000
+
+
 @dataclass(slots=True)
 class AttemptHandoff:
     card_id: str
@@ -142,6 +145,7 @@ class AttemptHandoff:
     diff_stat: str
     human_notes: list[str] = field(default_factory=list)
     extra_note: str = ""
+    prev_commit_sha: str = ""
 
     def render_prompt(self) -> str:
         """Render a bounded <=500-token deterministic Attempt Handoff Brief."""
@@ -164,8 +168,16 @@ class AttemptHandoff:
             lines.append("- Human high-trust constraints:")
             for n in self.human_notes[-5:]:
                 lines.append(f"  * {n[:200]}")
+        if self.prev_commit_sha:
+            lines.append(
+                f"- Previous evidence commit: {self.prev_commit_sha} "
+                "(verify new changes before re-submitting)"
+            )
         if self.extra_note:
-            lines.append(f"- Respawn instruction: {self.extra_note[:240]}")
+            extra_note = self.extra_note
+            if len(extra_note) > ATTEMPT_HANDOFF_EXTRA_NOTE_LIMIT:
+                extra_note = extra_note[:ATTEMPT_HANDOFF_EXTRA_NOTE_LIMIT] + "... [truncated]"
+            lines.append(f"- Respawn instruction: {extra_note}")
         return "\n".join(lines)
 
 

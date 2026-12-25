@@ -28,6 +28,13 @@ Feature: Board Lifecycle, Subtasks, Evidence Gate, and Blocked Aging
     Then card "HUG-109" has status "done"
     And card "HUG-109" timeline contains an audit entry for "Force Done"
 
+  Scenario: Re-submitting identical commit evidence warns without rejecting verification
+    Given an isolated Hugin board with a simulated clock
+    When a running card "HUG-UNCHANGED-BDD" is created
+    And an AI worker submits passing evidence at commit_sha "abc123" for "HUG-UNCHANGED-BDD"
+    And an AI worker submits passing evidence at commit_sha "abc123" for "HUG-UNCHANGED-BDD"
+    Then card "HUG-UNCHANGED-BDD" timeline contains an audit entry for "Unchanged commit_sha re-submitted (abc123)"
+
   Scenario: Stale Blocked cards dim after 48h, are never auto-deleted, and auto-brighten on wake
     Given an isolated Hugin board with a simulated clock
     When a blocked card "HUG-088" is created
