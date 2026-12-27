@@ -333,6 +333,7 @@ const MERGE_PHASES={merging:['pill-deep','⇪ merging'],resolving_conflict:['pil
 const canMerge=c=>c.mergeable&&c.status==='needs_review';
 const blockedWhy=c=>c.blocked_reason||(c.depends_on?`Waiting for ${c.depends_on} to be Done`:'');
 function statusPill(c){
+  if(c.status==='done')return '<span class="pill pill-ok">done</span>';
   const phase=MERGE_PHASES[c.status];
   if(!phase)return `<span class="pill pill-muted">${esc(c.status)}</span>`;
   const attempt=c.status==='resolving_conflict'?` ${c.merge.attempt}/${STATE.merge_attempts}`:'';
