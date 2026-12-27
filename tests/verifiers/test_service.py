@@ -27,6 +27,12 @@ def test_dashboard_is_english() -> None:
     assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_ISOLATIONS)
 
 
+def test_done_status_pill_uses_green_pill() -> None:
+    from hugin.server import DASHBOARD_HTML
+
+    assert "if(c.status==='done')return '<span class=\"pill pill-ok\">done</span>';" in DASHBOARD_HTML
+
+
 def test_dashboard_live_refresh_priority_badges_and_no_new_task_ui() -> None:
     from hugin.server import DASHBOARD_HTML
 
