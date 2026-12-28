@@ -13,6 +13,8 @@ from hugin.merge import ConflictHandoff, MergeQueue, escalation_question, next_p
 from hugin.models import (
     MERGE_RESOLVE_ATTEMPTS,
     MERGE_STATUSES,
+    UPSTREAM_SLICE_SUMMARY_CHARS,
+    UPSTREAM_SLICE_TOTAL_CHARS,
     WORKER_STATUSES,
     AttemptHandoff,
     Card,
@@ -23,6 +25,9 @@ from hugin.models import (
 from hugin.sessions import SessionBackend, default_backends, shell_command
 from hugin.store import BoardStore
 from hugin.workspaces import OvnfsManager, WorkspaceManager
+
+# Boilerplate human timeline actors excluded from parent high-trust constraints slice.
+_BOILERPLATE_ACTORS = frozenset({"You (Approve)", "You (Merge & Done)", "You (Force Done)"})
 
 DEFAULT_LOGS_DIR = Path.home() / ".local" / "share" / "hugin" / "logs"
 TAKEOVER_BLOCK_REASON = "Taken over in an interactive session; unblock to hand it back to a worker."
@@ -111,11 +116,59 @@ class WorkerRunner:
         human_notes = [
             e.text
             for e in self.store.list_timeline(card.id)
-            if e.trust == TrustLevel.HIGH and e.kind == "human"
+            if e.trust == TrustLevel.HIGH and e.kind == "human" and e.actor not in _BOILERPLATE_ACTORS
         ]
         if human_notes:
             limit = self.settings.human_notes_context_limit
             parts.append("# Human High-Trust Constraints\n" + "\n".join(f"- {n}" for n in human_notes[-limit:]))
+        # Layer 1: Parent high-trust constraints (downward).
+        if card.parent_id:
+            parent = self.store.get_card(card.parent_id)
+            if parent is not None:
+                p_notes = [
+                    e.text
+                    for e in self.store.list_timeline(parent.id)
+                    if e.trust == TrustLevel.HIGH and e.kind == "human" and e.actor not in _BOILERPLATE_ACTORS
+                ]
+                parent_lines = [f"# Parent Context ({parent.id})\n- Title: {parent.title}"]
+                if p_notes:
+                    limit = self.settings.human_notes_context_limit
+                    parent_lines.append("- Human high-trust constraints:")
+                    parent_lines.extend(f"  * {n}" for n in p_notes[-limit:])
+                parts.append("\n".join(parent_lines))
+        # Layer 2: Bounded 1-hop upstream dependency slice (medium-trust reference data).
+        if card.depends_on_ids:
+            dep_lines = [
+                "# Upstream Context (medium-trust, worker-reported data; verify before relying)"
+            ]
+            total = 0
+            for dep_id in card.depends_on_ids:
+                dep = self.store.get_card(dep_id)
+                if dep is None:
+                    continue
+                summary = (dep.evidence.summary if dep.evidence else "")[:UPSTREAM_SLICE_SUMMARY_CHARS]
+                chunk = [f"- {dep.id} ({dep.status.value}): {dep.title}"]
+                if summary:
+                    chunk.append(f"  summary: {summary}")
+                if dep.decisions:
+                    dec_txt = "; ".join(f"[{d.category}] {d.choice}" for d in dep.decisions[:5])
+                    chunk.append(f"  decisions: {dec_txt[:UPSTREAM_SLICE_SUMMARY_CHARS]}")
+                if dep.last_output_path:
+                    chunk.append(f"  report: {dep.last_output_path}")
+                block = "\n".join(chunk)
+                if total + len(block) > UPSTREAM_SLICE_TOTAL_CHARS:
+                    dep_lines.append("- ... [upstream slice truncated]")
+                    break
+                dep_lines.append(block)
+                total += len(block)
+            parts.append("\n".join(dep_lines))
+        # Layer 3: Thin sibling coordinates (awareness only; no transcripts or conclusions).
+        siblings = self.store.list_siblings(card.id)
+        if siblings:
+            sib_lines = ["# Sibling Cards (coordinates only)"]
+            for sib in siblings[:10]:
+                sib_lines.append(f"- {sib.id} ({sib.status.value}): {sib.title}")
+            parts.append("\n".join(sib_lines))
         if handoff is not None:
             parts.append(handoff.render_prompt())
         return "\n\n".join(parts)
@@ -237,9 +290,14 @@ class WorkerRunner:
             self.dispatch(card.id, resume=True)
 
     def _judge_resolution(self, card: Card, res: WorkerRunResult, unresolved: list[str]) -> bool:
-        """Gate a finished resolution turn: a clean exit plus passing evidence submitted during it."""
+        """Gate a finished resolution turn: clean exit, passing evidence, and no sticky decision ack hold."""
         evidence = card.evidence
         if res.exit_code == 0 and evidence is not None and evidence.exit_code == 0:
+            if card.decision_ack_required:
+                self.store.abort_merge(
+                    card.id, "New decision requires human acknowledgment before merging"
+                )
+                return False
             self.store.requeue_merge(card.id)
             return True
         if res.exit_code != 0:
@@ -348,6 +406,7 @@ class WorkerRunner:
                     card_id=card_id,
                     isolation=card.isolation,
                     reset=reset_ovnfs,
+                    require_isolated=card.origin == "agent_derived" and card.isolation == "ovnfs_ephemeral",
                 )
                 cwd = resolved.path
                 provider = resolved.provider

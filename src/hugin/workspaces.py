@@ -249,8 +249,11 @@ class WorkspaceManager:
         card_id: str,
         isolation: str,
         reset: bool = False,
+        require_isolated: bool = False,
     ) -> ResolvedWorkspace:
         if isolation == "host_direct":
+            if require_isolated:
+                raise RuntimeError(f"card {card_id} requires an isolated workspace provider")
             return ResolvedWorkspace(path=base_dir, provider="direct")
 
         fallback_reasons: list[str] = []
@@ -308,11 +311,18 @@ class WorkspaceManager:
                 continue
 
             if spec.kind == "direct":
+                if require_isolated:
+                    fallback_reasons.append(f"{pname} is not isolated")
+                    continue
                 return ResolvedWorkspace(
                     path=base_dir,
                     provider="direct",
                     fallback_note="; ".join(fallback_reasons) or "configured direct",
                 )
+
+        if require_isolated:
+            detail = "; ".join(fallback_reasons) or "no isolated provider configured"
+            raise RuntimeError(f"no isolated workspace provider available for {card_id}: {detail}")
 
         return ResolvedWorkspace(
             path=base_dir,

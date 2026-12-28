@@ -20,6 +20,7 @@ from hugin.models import (
     AttemptHandoff,
     Card,
     CardStatus,
+    DecisionItem,
     Evidence,
     MergeConflict,
     Priority,
@@ -27,6 +28,7 @@ from hugin.models import (
     TimelineEntry,
     TrustLevel,
     is_playbook_path,
+    parse_decisions,
 )
 
 SECONDS_PER_HOUR = 3600.0
@@ -119,7 +121,15 @@ CREATE TABLE IF NOT EXISTS cards (
     project_id TEXT NOT NULL DEFAULT 'default',
     project_prefix TEXT NOT NULL DEFAULT 'HUG',
     merge_attempt INTEGER NOT NULL DEFAULT 0,
-    merge_conflicts TEXT NOT NULL DEFAULT '[]'
+    merge_conflicts TEXT NOT NULL DEFAULT '[]',
+    decisions_json TEXT NOT NULL DEFAULT '[]',
+    decision_ack_required INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS card_dependencies (
+    card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    depends_on_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    PRIMARY KEY (card_id, depends_on_id)
 );
 
 -- The card that last merged each path, to name the other side of a later conflict.
@@ -223,10 +233,29 @@ class BoardStore:
             "project_prefix": "TEXT NOT NULL DEFAULT 'HUG'",
             "merge_attempt": "INTEGER NOT NULL DEFAULT 0",
             "merge_conflicts": "TEXT NOT NULL DEFAULT '[]'",
+            "decisions_json": "TEXT NOT NULL DEFAULT '[]'",
+            "decision_ack_required": "INTEGER NOT NULL DEFAULT 0",
         }
         for col, spec in migrations.items():
             if col not in existing:
                 self._conn.execute(f"ALTER TABLE cards ADD COLUMN {col} {spec}")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS card_dependencies (
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                depends_on_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                PRIMARY KEY (card_id, depends_on_id)
+            )
+            """
+        )
+        # Backfill legacy single-column dependencies into card_dependencies (idempotent).
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO card_dependencies (card_id, depends_on_id)
+            SELECT id, depends_on_id FROM cards
+            WHERE depends_on_id IS NOT NULL AND depends_on_id != ''
+            """
+        )
 
     @staticmethod
     def _normalize_project_id(project_id: str) -> str:
@@ -357,6 +386,16 @@ class BoardStore:
         with self._lock:
             self._conn.close()
 
+    def _get_dependency_ids(self, card_id: str, fallback: str | None = None) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT depends_on_id FROM card_dependencies WHERE card_id = ? ORDER BY rowid ASC",
+            (card_id,),
+        ).fetchall()
+        ids = [str(r["depends_on_id"]) for r in rows]
+        if not ids and fallback:
+            return [fallback]
+        return ids
+
     def _row_to_card(self, row: sqlite3.Row) -> Card:
         ev_raw = row["evidence_json"]
         evidence = None
@@ -369,7 +408,12 @@ class BoardStore:
                 summary=d["summary"],
                 diff_stat=d.get("diff_stat", ""),
                 diff_text=d.get("diff_text", ""),
+                decisions=parse_decisions(d.get("decisions", [])),
             )
+        dep_ids = self._get_dependency_ids(str(row["id"]), row["depends_on_id"])
+        raw_decisions = row["decisions_json"] if "decisions_json" in row.keys() else "[]"
+        decisions = parse_decisions(json.loads(raw_decisions or "[]"))
+        ack_req = bool(row["decision_ack_required"]) if "decision_ack_required" in row.keys() else False
         return Card(
             id=row["id"],
             title=row["title"],
@@ -409,6 +453,9 @@ class BoardStore:
             project_prefix=row["project_prefix"] or "HUG",
             merge_attempt=int(row["merge_attempt"]),
             merge_conflicts=[MergeConflict(**c) for c in json.loads(row["merge_conflicts"])],
+            depends_on_ids=dep_ids,
+            decisions=decisions,
+            decision_ack_required=ack_req,
         )
 
     def _next_card_id(self, project_id: str, prefix: str) -> str:
@@ -425,6 +472,26 @@ class BoardStore:
         )
         return f"{prefix}-{idx}"
 
+    @staticmethod
+    def _normalize_dep_ids(
+        depends_on_id: str | None = None,
+        depends_on_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> list[str]:
+        if depends_on_id is not None and depends_on_ids is not None:
+            raise ValueError("pass either depends_on_id or depends_on_ids, not both")
+        raw = list(depends_on_ids) if depends_on_ids is not None else ([depends_on_id] if depends_on_id else [])
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            dep = str(item).strip()
+            if not dep:
+                continue
+            if dep in seen:
+                raise ValueError(f"duplicate dependency id: {dep}")
+            seen.add(dep)
+            cleaned.append(dep)
+        return cleaned
+
     def create_card(
         self,
         *,
@@ -440,9 +507,11 @@ class BoardStore:
         card_prefix: str | None = None,
         priority: Priority = Priority.P1,
         lane: str = "standard",
-        status: CardStatus = CardStatus.AWAITING_APPROVAL,
+        status: CardStatus | None = CardStatus.AWAITING_APPROVAL,
         parent_id: str | None = None,
         depends_on_id: str | None = None,
+        depends_on_ids: list[str] | tuple[str, ...] | None = None,
+        auto_start: bool = False,
         preset: str = "standard",
         recommended_preset: str | None = None,
         inject_prompt: str = "prompts/implement.md",
@@ -453,13 +522,20 @@ class BoardStore:
         origin: str = "user_direct",
         trust: TrustLevel = TrustLevel.HIGH,
     ) -> Card:
+        dep_list = self._normalize_dep_ids(depends_on_id, depends_on_ids)
+        first_dep = dep_list[0] if dep_list else None
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             if parent_id is not None:
                 parent = self.get_card(parent_id)
                 if parent is None:
+                    self._conn.rollback()
                     raise ValueError(f"parent card {parent_id} not found")
                 if parent.parent_id is not None:
+                    self._conn.rollback()
                     raise ValueError("Hugin enforces strictly 1-level subtasks (no 2-level nesting)")
+                if not workspace_dir and parent.workspace_dir:
+                    workspace_dir = parent.workspace_dir
                 card_project_id = parent.project_id
                 card_project_prefix = parent.project_prefix
                 if project_id is not None or project is not None or project_key is not None:
@@ -493,6 +569,21 @@ class BoardStore:
             self._ensure_project(card_project_id, card_project_prefix)
 
             cid = card_id or self._next_card_id(card_project_id, card_project_prefix)
+            for dep in dep_list:
+                if dep == cid:
+                    self._conn.rollback()
+                    raise ValueError(f"card {cid} cannot depend on itself")
+                if parent_id is not None and dep == parent_id:
+                    self._conn.rollback()
+                    raise ValueError(f"card {cid} cannot depend on its own parent {parent_id}")
+                if self.get_card(dep) is None:
+                    self._conn.rollback()
+                    raise ValueError(f"dependency card {dep} not found")
+            resolved_status = (
+                self._start_status_locked(dep_list)
+                if auto_start
+                else (status if status is not None else CardStatus.AWAITING_APPROVAL)
+            )
             now = self.clock.now()
             sess_id = str(uuid.uuid4())
             self._conn.execute(
@@ -512,9 +603,9 @@ class BoardStore:
                     workspace_dir,
                     priority.value,
                     lane,
-                    status.value,
+                    resolved_status.value,
                     parent_id,
-                    depends_on_id,
+                    first_dep,
                     preset,
                     recommended_preset or preset,
                     inject_prompt,
@@ -532,6 +623,11 @@ class BoardStore:
                     card_project_prefix,
                 ),
             )
+            for dep in dep_list:
+                self._conn.execute(
+                    "INSERT INTO card_dependencies (card_id, depends_on_id) VALUES (?, ?)",
+                    (cid, dep),
+                )
             if card_id is not None:
                 exact = re.fullmatch(rf"{re.escape(card_project_prefix)}-(\d+)", cid)
                 if exact:
@@ -653,16 +749,36 @@ class BoardStore:
                 for r in rows
             ]
 
+    def _all_deps_settled(self, card_id: str) -> bool:
+        rows = self._conn.execute(
+            """
+            SELECT c.status FROM card_dependencies d
+            JOIN cards c ON c.id = d.depends_on_id
+            WHERE d.card_id = ?
+            """,
+            (card_id,),
+        ).fetchall()
+        return all(str(r["status"]) in (CardStatus.DONE.value, CardStatus.ARCHIVED.value) for r in rows)
+
     def _unlock_dependents(self, completed_card_id: str) -> list[str]:
         now = self.clock.now()
-        # A blocked_reason marks a human hold (Block / Takeover), which only the human releases.
+        # A blocked_reason marks a human hold (Block / Reject / Overlap / Takeover), which only the human releases.
         rows = self._conn.execute(
-            "SELECT id FROM cards WHERE depends_on_id = ? AND status = ? AND blocked_reason = '' AND feedback_question IS NULL",
+            """
+            SELECT DISTINCT c.id FROM cards c
+            JOIN card_dependencies d ON d.card_id = c.id
+            WHERE d.depends_on_id = ?
+              AND c.status = ?
+              AND c.blocked_reason = ''
+              AND c.feedback_question IS NULL
+            """,
             (completed_card_id, CardStatus.BLOCKED.value),
         ).fetchall()
         unlocked: list[str] = []
         for r in rows:
             dep_id = str(r["id"])
+            if not self._all_deps_settled(dep_id):
+                continue
             self._conn.execute(
                 """
                 UPDATE cards
@@ -678,6 +794,43 @@ class BoardStore:
             unlocked.append(dep_id)
         return unlocked
 
+    def record_decisions(self, card_id: str, decisions: list[DecisionItem] | list[dict[str, Any]]) -> Card:
+        """Persist structured tradeoff decisions on a card with sticky human-ack hold."""
+        parsed = parse_decisions(decisions)
+        with self._lock:
+            card = self._require(card_id)
+            merged = list(card.decisions) + parsed
+            ack_required = card.decision_ack_required or any(d.needs_human_ack for d in parsed)
+            self._conn.execute(
+                """
+                UPDATE cards
+                SET decisions_json = ?, decision_ack_required = ?, updated_at = ?, version = version + 1
+                WHERE id = ?
+                """,
+                (json.dumps([d.to_dict() for d in merged], ensure_ascii=False), int(ack_required), self.clock.now(), card_id),
+            )
+            self._conn.commit()
+            return self._require(card_id)
+
+    def has_unfinished_worker_run(self, card_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM worker_runs WHERE card_id = ? AND finished_at IS NULL LIMIT 1",
+                (card_id,),
+            ).fetchone()
+            return row is not None
+
+    def list_siblings(self, card_id: str) -> list[Card]:
+        with self._lock:
+            card = self.get_card(card_id)
+            if card is None or not card.parent_id:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM cards WHERE parent_id = ? AND id != ? ORDER BY created_at ASC",
+                (card.parent_id, card_id),
+            ).fetchall()
+            return [self._row_to_card(r) for r in rows]
+
     def submit_evidence(
         self,
         *,
@@ -688,12 +841,19 @@ class BoardStore:
         summary: str,
         diff_stat: str = "",
         diff_text: str = "",
+        decisions: list[DecisionItem] | list[dict[str, Any]] | None = None,
     ) -> Card:
+        parsed_decisions = parse_decisions(decisions) if decisions is not None else []
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             card = self.get_card(card_id)
             if card is None:
+                self._conn.rollback()
                 raise ValueError(f"card {card_id} not found")
             now = self.clock.now()
+            all_decisions = list(card.decisions) + parsed_decisions
+            new_ack = any(d.needs_human_ack for d in parsed_decisions)
+            sticky_ack = card.decision_ack_required or new_ack
             ev_json = json.dumps(
                 {
                     "commit_sha": commit_sha,
@@ -702,28 +862,56 @@ class BoardStore:
                     "summary": summary,
                     "diff_stat": diff_stat,
                     "diff_text": diff_text,
+                    "decisions": [d.to_dict() for d in parsed_decisions],
                 },
                 ensure_ascii=False,
             )
             merging = card.status in MERGE_STATUSES
-            passed = exit_code == 0 and bool(commit_sha.strip()) and not card.awaiting_decision and not merging
+            can_auto_complete_state = card.status in (CardStatus.RUNNING, CardStatus.NEEDS_REVIEW)
+            unmerged_checkout = card.isolation == "ovnfs_mergeable" and bool(card.active_checkout_path)
+            ephemeral_research = card.isolation == "ovnfs_ephemeral" and card.inject_prompt == "prompts/research.md"
+            gate_green = exit_code == 0 and bool(commit_sha.strip())
+            passed = (
+                gate_green
+                and can_auto_complete_state
+                and not card.awaiting_decision
+                and not merging
+                and not sticky_ack
+                and not unmerged_checkout
+                and not ephemeral_research
+            )
+            hold_for_review = (
+                gate_green
+                and not merging
+                and not card.awaiting_decision
+                and (sticky_ack or unmerged_checkout or ephemeral_research)
+                and can_auto_complete_state
+            )
             previous_commit_sha = card.evidence.commit_sha if card.evidence is not None else ""
             unchanged_commit_sha = bool(commit_sha.strip()) and commit_sha == previous_commit_sha
-            new_status = CardStatus.DONE if passed else card.status
+            if passed:
+                new_status = CardStatus.DONE
+            elif hold_for_review:
+                new_status = CardStatus.NEEDS_REVIEW
+            else:
+                new_status = card.status
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, evidence_json = ?, last_exit_code = ?, last_diff_stat = ?,
+                SET status = ?, evidence_json = ?, decisions_json = ?, decision_ack_required = ?,
+                    last_exit_code = ?, last_diff_stat = ?,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
                 (
                     new_status.value,
                     ev_json,
+                    json.dumps([d.to_dict() for d in all_decisions], ensure_ascii=False),
+                    int(sticky_ack),
                     exit_code,
                     diff_stat,
                     now,
-                    now if passed else card.status_changed_at,
+                    now if new_status != card.status else card.status_changed_at,
                     card_id,
                 ),
             )
@@ -731,8 +919,16 @@ class BoardStore:
                 verdict = "PASSED (transitioned to done)"
             elif exit_code == 0 and card.awaiting_decision:
                 verdict = "HELD (human decision pending)"
+            elif exit_code == 0 and sticky_ack and merging:
+                verdict = "HELD (human acknowledgment required during conflict resolution)"
             elif exit_code == 0 and merging:
                 verdict = "RECORDED (merge in progress; the Merge Queue completes the card)"
+            elif hold_for_review and sticky_ack:
+                verdict = "HELD (human acknowledgment required for recorded decisions)"
+            elif hold_for_review and unmerged_checkout:
+                verdict = "HELD (needs merge into main folder before done)"
+            elif hold_for_review and ephemeral_research:
+                verdict = "HELD (ephemeral research requires human review)"
             else:
                 verdict = f"REJECTED (exit={exit_code}, remains {card.status.value})"
             self._conn.execute(
@@ -769,6 +965,7 @@ class BoardStore:
                 """
                 UPDATE cards
                 SET status = ?, dimmed = 0, feedback_question = NULL, merge_attempt = 0,
+                    decision_ack_required = 0,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
@@ -796,11 +993,13 @@ class BoardStore:
         comment: str = "",
     ) -> Card:
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             card = self.get_card(card_id)
             if card is None:
+                self._conn.rollback()
                 raise ValueError(f"card {card_id} not found")
             now = self.clock.now()
-            status = self.start_status(card.depends_on_id)
+            status = self._start_status_locked(card.depends_on_ids)
             new_preset = preset or card.preset
             new_prompt = inject_prompt or card.inject_prompt
             new_iso = isolation or card.isolation
@@ -860,14 +1059,15 @@ class BoardStore:
             if card is None:
                 raise ValueError(f"card {card_id} not found")
             now = self.clock.now()
+            reason = f"Rejected by human. {comment.strip()}".strip()
             self._conn.execute(
                 """
                 UPDATE cards
-                SET status = ?, feedback_question = NULL, merge_attempt = 0, updated_at = ?,
+                SET status = ?, blocked_reason = ?, feedback_question = NULL, merge_attempt = 0, updated_at = ?,
                     status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
-                (CardStatus.BLOCKED.value, now, now, card_id),
+                (CardStatus.BLOCKED.value, reason, now, now, card_id),
             )
             text = f"Rejected to Blocked. {comment.strip()}".strip()
             self._conn.execute(
@@ -1257,10 +1457,16 @@ class BoardStore:
                 self._conn.execute(
                     """
                     UPDATE cards
-                    SET status = ?, updated_at = ?, status_changed_at = ?, version = version + 1
+                    SET status = ?, blocked_reason = ?, updated_at = ?, status_changed_at = ?, version = version + 1
                     WHERE id = ?
                     """,
-                    (CardStatus.BLOCKED.value, now, now, other_card_id),
+                    (
+                        CardStatus.BLOCKED.value,
+                        f"Paused waiting for {card_id} overlap resolution.",
+                        now,
+                        now,
+                        other_card_id,
+                    ),
                 )
                 self._conn.execute(
                     "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1388,15 +1594,27 @@ class BoardStore:
             assert card is not None
             return card
 
-    def start_status(self, depends_on_id: str | None) -> CardStatus:
-        """Status of a card cleared to start: Blocked (auto-unlocked later) while its dependency is open."""
-        if not depends_on_id:
+    def _start_status_locked(self, dep_ids: list[str]) -> CardStatus:
+        if not dep_ids:
             return CardStatus.RUNNING
-        dependency = self.get_card(depends_on_id)
-        if dependency is None:
-            raise ValueError(f"dependency card {depends_on_id} not found")
-        met = dependency.status in (CardStatus.DONE, CardStatus.ARCHIVED)
-        return CardStatus.RUNNING if met else CardStatus.BLOCKED
+        for dep_id in dep_ids:
+            dependency = self.get_card(dep_id)
+            if dependency is None:
+                raise ValueError(f"dependency card {dep_id} not found")
+            if dependency.status not in (CardStatus.DONE, CardStatus.ARCHIVED):
+                return CardStatus.BLOCKED
+        return CardStatus.RUNNING
+
+    def start_status(
+        self,
+        depends_on_id: str | None = None,
+        *,
+        depends_on_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> CardStatus:
+        """Status of a card cleared to start: Blocked (auto-unlocked later) while any dependency is open."""
+        dep_list = self._normalize_dep_ids(depends_on_id, depends_on_ids)
+        with self._lock:
+            return self._start_status_locked(dep_list)
 
     def _require(self, card_id: str) -> Card:
         card = self.get_card(card_id)
@@ -1448,6 +1666,7 @@ class BoardStore:
                 kind="human",
                 merge_attempt=0,
                 merge_conflicts="[]",
+                decision_ack_required=0,
             )
 
     def begin_resolution(self, card_id: str, *, attempt: int, preset: str) -> Card | None:
@@ -1493,6 +1712,7 @@ class BoardStore:
     def complete_merge(self, card_id: str, *, base_dir: str, paths: list[str]) -> Card:
         """Record what reached the main folder and complete the card unless a human intervened."""
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             now = self.clock.now()
             for path in paths:
                 self._conn.execute(
@@ -1502,13 +1722,29 @@ class BoardStore:
             text = f"Merged {len(paths)} path(s) into {base_dir}."
             card = self._require(card_id)
             if card.status != CardStatus.MERGING:
-                self.append_timeline(card_id, kind="system", actor="Merge Queue", text=text)
+                self._conn.execute(
+                    "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
+                    (card_id, now, "system", "Merge Queue", text, TrustLevel.MEDIUM.value),
+                )
+                self._conn.commit()
                 return self._require(card_id)
             self._conn.execute("DELETE FROM active_paths WHERE card_id = ?", (card_id,))
-            done = self._transition(card_id, CardStatus.DONE, text=text, merge_attempt=0, merge_conflicts="[]")
+            self._conn.execute(
+                """
+                UPDATE cards
+                SET status = ?, updated_at = ?, status_changed_at = ?, version = version + 1,
+                    merge_attempt = 0, merge_conflicts = '[]'
+                WHERE id = ?
+                """,
+                (CardStatus.DONE.value, now, now, card_id),
+            )
+            self._conn.execute(
+                "INSERT INTO timeline (card_id, ts, kind, actor, text, trust) VALUES (?, ?, ?, ?, ?, ?)",
+                (card_id, now, "system", "Merge Queue", text, TrustLevel.MEDIUM.value),
+            )
             self._unlock_dependents(card_id)
             self._conn.commit()
-            return done
+            return self._require(card_id)
 
     def abort_merge(self, card_id: str, reason: str) -> None:
         """Hand a card the Merge Queue cannot process back to the human."""

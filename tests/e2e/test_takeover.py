@@ -48,7 +48,13 @@ def test_takeover_during_workspace_preparation_never_starts_a_turn(
 
     class SlowWorkspaces(WorkspaceManager):
         def ensure_workspace(
-            self, *, base_dir: Path, card_id: str, isolation: str, reset: bool = False
+            self,
+            *,
+            base_dir: Path,
+            card_id: str,
+            isolation: str,
+            reset: bool = False,
+            require_isolated: bool = False,
         ) -> ResolvedWorkspace:
             preparing.set()
             assert finish_preparing.wait(timeout=WAIT_SECONDS)
