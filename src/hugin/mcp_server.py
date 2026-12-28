@@ -33,9 +33,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "board_create_card",
         "description": (
-            "Create a new ticket card (optional 1-level parent_id and single depends_on_id). "
-            "Only for splitting off genuinely independent work items. NEVER use it to ask for human "
-            "approval or a decision about your current card; use card_request_decision for that."
+            "Create a new ticket card (optional 1-level parent_id and fan-in depends_on_ids). "
+            "When invoked by a worker (HUGIN_CARD_ID set), parent_id is forced to the worker card, "
+            "origin becomes agent_derived/medium, and only isolated ephemeral children may auto_start. "
+            "NEVER use it to ask for human approval; use card_request_decision for that."
         ),
         "inputSchema": {
             "type": "object",
@@ -51,6 +52,7 @@ TOOLS: list[dict[str, Any]] = [
                 "prefix": {"type": "string", "description": "Alias for project_prefix."},
                 "parent_id": {"type": "string"},
                 "depends_on_id": {"type": "string"},
+                "depends_on_ids": {"type": "array", "items": {"type": "string"}},
                 "origin": {"type": "string"},
                 "preset": {"type": "string", "description": "A preset name from presets.toml."},
                 "inject_prompt": {
@@ -103,8 +105,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "card_submit_evidence",
         "description": (
-            "Submit deterministic test/commit evidence (exit_code=0 transitions card to done). "
-            "While resolving a merge conflict it gates the merge instead; the merge queue completes the card."
+            "Submit deterministic test/commit evidence with optional structured decisions. "
+            "Mergeable cards with unmerged checkouts, ephemeral research cards, and decisions flagged "
+            "needs_human_ack stay in needs_review until human review or merge."
         ),
         "inputSchema": {
             "type": "object",
@@ -115,6 +118,31 @@ TOOLS: list[dict[str, Any]] = [
                 "exit_code": {"type": "integer"},
                 "summary": {"type": "string"},
                 "diff_stat": {"type": "string"},
+                "decisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "category": {
+                                "type": "string",
+                                "enum": [
+                                    "reuse_vs_new",
+                                    "contract_change",
+                                    "behavior_boundary",
+                                    "scope_cut",
+                                    "assumption",
+                                ],
+                            },
+                            "choice": {"type": "string"},
+                            "alternatives": {"type": "string"},
+                            "reason": {"type": "string"},
+                            "risk": {"type": "string"},
+                            "needs_human_ack": {"type": "boolean"},
+                        },
+                        "required": ["category", "choice", "alternatives", "reason", "risk", "needs_human_ack"],
+                    },
+                },
             },
             "required": ["card_id", "commit_sha", "test_cmd", "exit_code", "summary"],
         },
@@ -179,23 +207,37 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         if unknown:
             raise ValueError(f"unknown arguments: {', '.join(sorted(unknown))}")
         preset, playbook, isolation = _card_config(args)
-        origin = str(args.get("origin", "user_direct"))
-        trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
-        auto_start = bool(args.get("auto_start", False)) and trust == TrustLevel.HIGH
-        depends_on_id = args.get("depends_on_id")
-        status = store.start_status(depends_on_id) if auto_start else CardStatus.AWAITING_APPROVAL
+        own_card_id = os.environ.get(CARD_ID_ENV)
+        if own_card_id:
+            requested_parent = args.get("parent_id")
+            if requested_parent is not None and str(requested_parent) != own_card_id:
+                raise ValueError(
+                    f"worker on {own_card_id} must attach children to {own_card_id}, not {requested_parent}"
+                )
+            parent_id: str | None = own_card_id
+            origin = "agent_derived"
+            trust = TrustLevel.MEDIUM
+            # Only read-only ephemeral children may auto-start when spawned by a worker.
+            auto_start = bool(args.get("auto_start", False)) and isolation == "ovnfs_ephemeral"
+        else:
+            parent_id = args.get("parent_id")
+            origin = str(args.get("origin", "user_direct"))
+            trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
+            auto_start = bool(args.get("auto_start", False)) and trust == TrustLevel.HIGH
         card = store.create_card(
             title=str(args["title"]),
             description=str(args.get("description", "")),
             priority=Priority(str(args.get("priority", "P1"))),
             lane=str(args.get("lane", "standard")),
-            status=status,
+            status=CardStatus.AWAITING_APPROVAL,
             project_id=args.get("project_id") or args.get("project"),
             project=args.get("project"),
             project_prefix=args.get("project_prefix") or args.get("prefix"),
             prefix=args.get("prefix"),
-            parent_id=args.get("parent_id"),
-            depends_on_id=depends_on_id,
+            parent_id=parent_id,
+            depends_on_id=args.get("depends_on_id"),
+            depends_on_ids=args.get("depends_on_ids"),
+            auto_start=auto_start,
             origin=origin,
             trust=trust,
             preset=preset,
@@ -210,6 +252,9 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             raise ValueError(f"card {cid} not found")
         return {"card": found.to_dict(timeline=store.list_timeline(cid), overlap=store.get_overlap_for_card(cid))}
     if name == "board_respawn":
+        own_card_id = os.environ.get(CARD_ID_ENV)
+        if own_card_id:
+            raise ValueError(f"board_respawn is forbidden inside worker context ({own_card_id})")
         cid = str(args["card_id"])
         handoff = build_attempt_handoff(
             store,
@@ -226,22 +271,30 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         )
         return {"card": card.to_dict(), "handoff_prompt": handoff.render_prompt()}
     if name == "card_append_note":
+        own_card_id = os.environ.get(CARD_ID_ENV)
+        requested_trust = TrustLevel(str(args.get("trust", "medium")))
+        trust = TrustLevel.MEDIUM if own_card_id and requested_trust == TrustLevel.HIGH else requested_trust
         entry = store.append_timeline(
             str(args["card_id"]),
             kind="ai",
             actor=str(args.get("actor", "Worker")),
             text=str(args["text"]),
-            trust=TrustLevel(str(args.get("trust", "medium"))),
+            trust=trust,
         )
         return {"entry": entry.to_dict()}
     if name == "card_submit_evidence":
+        cid = str(args["card_id"])
+        own_card_id = os.environ.get(CARD_ID_ENV)
+        if own_card_id and cid != own_card_id:
+            raise ValueError(f"card_submit_evidence is limited to your own card {own_card_id}, not {cid}")
         card = store.submit_evidence(
-            card_id=str(args["card_id"]),
+            card_id=cid,
             commit_sha=str(args["commit_sha"]),
             test_cmd=str(args["test_cmd"]),
             exit_code=int(args["exit_code"]),
             summary=str(args["summary"]),
             diff_stat=str(args.get("diff_stat", "")),
+            decisions=args.get("decisions"),
         )
         return {"card": card.to_dict()}
     if name == "card_request_decision":

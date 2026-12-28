@@ -14,6 +14,18 @@ from hugin.models import MERGE_RESOLVE_ATTEMPTS, Card, MergeConflict
 BRIEF_PATH_LIMIT = 20
 BRIEF_SUMMARY_CHARS = 200
 BRIEF_STDERR_CHARS = 600
+BRIEF_DECISIONS_LIMIT = 5
+BRIEF_DECISION_CHARS = 120
+
+
+def _format_card_decisions(card: Card) -> str:
+    if not card.decisions:
+        return ""
+    parts = [
+        f"[{d.category}] {d.choice[:BRIEF_DECISION_CHARS]}"
+        for d in card.decisions[:BRIEF_DECISIONS_LIMIT]
+    ]
+    return "; ".join(parts)
 
 
 class MergeQueue:
@@ -98,11 +110,15 @@ class ConflictHandoff:
 
     def _summary(self, card: Card, role: str) -> list[str]:
         summary = card.evidence.summary if card.evidence else "no worker summary"
-        return [
+        lines = [
             f"- {card.id} ({role}): \"{card.title}\"; status={card.status.value}; "
             f"{summary[:BRIEF_SUMMARY_CHARS]}",
-            f"  logs (read-only): {self.logs_dir / card.id}/",
         ]
+        decisions = _format_card_decisions(card)
+        if decisions:
+            lines.append(f"  decisions: {decisions}")
+        lines.append(f"  logs (read-only): {self.logs_dir / card.id}/")
+        return lines
 
     def render_prompt(self) -> str:
         lines = [
@@ -127,10 +143,18 @@ def escalation_question(card: Card, others: list[Card]) -> str:
     names = " and ".join(f"{o.id} \"{o.title}\"" for o in others)
     theirs = names or "the current content of the main folder"
     paths = _listed([c.path for c in card.merge_conflicts])
+    decision_lines: list[str] = []
+    if own_dec := _format_card_decisions(card):
+        decision_lines.append(f"- {card.id} decisions: {own_dec}")
+    for other in others:
+        if other_dec := _format_card_decisions(other):
+            decision_lines.append(f"- {other.id} decisions: {other_dec}")
+    decision_block = ("\nRecorded decisions:\n" + "\n".join(decision_lines) + "\n") if decision_lines else ""
     return (
         f"{card.id} could not be merged automatically after {MERGE_RESOLVE_ATTEMPTS} attempts, "
         "so nothing was written to the main folder.\n"
         f"{card.id} \"{card.title}\" collides with {theirs} in: {paths}.\n"
+        f"{decision_block}"
         f"A) Keep what is already in the main folder ({theirs}); {card.id} adapts or drops its "
         "overlapping change.\n"
         f"B) {card.id} wins: apply \"{card.title}\" over the overlapping part of the main folder.\n"

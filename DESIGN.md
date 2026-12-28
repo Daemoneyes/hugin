@@ -116,15 +116,17 @@ No heavy point-to-point A2A protocol and no reliance on AI "remembering" to poll
   - Global Do-Not-Disturb (`仅 P0 破窗`) lives in the topbar rather than per-card `Focus` buttons.
 
 ### 3.6 MCP Tool Surface (8 Atomic Tools, Role-Scoped)
-- **Router**: `board_list`, `board_create_card` *(with optional `parent_id`, `depends_on_id`)*, `board_get_card`, `board_dispatch` / `board_respawn`.
-- **Worker** *(scoped strictly to own card + declared `depends_on`)*: `card_read`, `card_append_note`, `card_submit_evidence` *(no `set_status(done)`!)*, `card_request_decision`, `card_flag_conflict`, `card_propose_split`.
+- **Router**: `board_list`, `board_create_card` *(with optional 1-level `parent_id`, fan-in `depends_on_ids`)*, `board_get_card`, `board_respawn` *(forbidden inside worker context)*.
+- **Worker** *(scoped to own card when `HUGIN_CARD_ID` is set — accidental-misuse guardrail, not a hostile-shell sandbox)*: `card_append_note` *(clamped to `medium` trust)*, `card_submit_evidence` *(own card only; structured 6-field `decisions` with sticky `needs_human_ack` hold; mergeable unmerged checkouts and ephemeral research stay in `needs_review`)*, `card_request_decision`, `card_flag_conflict`.
+- **3-Layer Context Injection (`runner.py:_build_prompt`)**: (1) parent `trust=HIGH, kind=human` constraints (boilerplate excluded), (2) bounded `medium-trust` 1-hop upstream slice (`summary`, `decisions`, persisted `last_output_path`) for `depends_on_ids`, (3) thin sibling coordinates (`id`, `status`, `title`).
 
 ---
 
 ## 4. SQLite Schema (`~/.local/share/hugin/hugin.sqlite`, WAL Mode)
 
 Core tables (single source of truth; `hugin export` renders Markdown/JSONL archives on demand):
-- `cards`: `id`, `parent_id` *(nullable, max depth 1)*, `depends_on_id` *(nullable)*, `title` (human-readable), `lane` (`deep|fast`), `status` (`inbox|running|needs_decision|blocked|focus_interactive|done`), `priority` (`P0..P3`), `visual_state` (`active|dimmed`), `tier` (`t1..t4`), `isolation_mode`, `repo`, `checkout_path`, `active_paths_json`, `worker_adapter`, `worker_session_id`, `worker_pid`, `retry_count`, `approved_sha`, `rev` (row-version for safe concurrent updates), `created_at`, `updated_at`.
+- `cards`: `id`, `parent_id` *(nullable, max depth 1)*, `depends_on_id` *(legacy alias, backfilled)*, `decisions_json`, `decision_ack_required` *(sticky hold)*, `title` (human-readable), `lane` (`deep|fast`), `status` (`awaiting_approval|running|needs_review|merging|resolving_conflict|blocked|failed|done|archived`), `priority` (`P0..P3|DEEP`), `dimmed`, `isolation`, `workspace_dir` *(inherited by children)*, `blocked_reason` *(set on human Block/Reject/Overlap/Takeover so auto-unlock never restarts them)*, `active_checkout_path`, `approved_sha`, `version`, `created_at`, `updated_at`.
+- `card_dependencies`: `(card_id, depends_on_id)` composite-PK table with foreign keys, evaluated inside `BEGIN IMMEDIATE` transactions for zero-lost-wakeup fan-in unlocks.
 - `card_timeline`: append-only interleaved entries (`card_id`, `author_type: human|agent|system`, `trust: high|medium|low`, `kind: milestone|comment|decision_req|evidence|conflict|override`, `body`, `meta_json`, `created_at`).
 - `decision_overrides`: `{id, card_id, input_snapshot_json, model_output_json, human_override_json, created_at}`.
 

@@ -84,16 +84,18 @@ A card isolated as `ovnfs_mergeable` offers **Merge & Done** once it is in `Need
 
 On a conflict the main folder is left untouched. Hugin pulls the folder's newer files into the card's own checkout (`resolving_conflict`) and the same worker resolves them and reruns the gates before the card is queued again. A second attempt runs on the next model preset (`preset_escalation` in `hugin.toml`) with a compact Conflict Handoff Brief: conflicted files, `stderr_tail`, both cards' structured summaries, a `trust=medium` boundary note, and read-only log file pointers for both cards (full transcripts are never inlined). If that also fails, or the two changes contradict each other, the card is blocked with a plain A-or-B question; answering it resumes the merge.
 
-A card with an unfinished `depends_on` card stays `blocked` when it is approved or auto-started, and starts when that card is `done`.
+Cards can declare multiple prerequisites via `depends_on_ids` (stored in `card_dependencies`, with legacy `depends_on_id` backfilled automatically). A card with any unfinished dependency stays `blocked` at zero model cost and transitions to `running` atomically once every prerequisite is `done` or `archived`. Mergeable cards with an unmerged isolated checkout and ephemeral `prompts/research.md` cards stay in `needs_review` on passing evidence; `done` on a mergeable card means merged or explicitly accepted by a human.
+
+Workers submitting evidence may include structured `decisions` (6 fields: `category`, `choice`, `alternatives`, `reason`, `risk`, boolean `needs_human_ack`), persisted in `cards.decisions_json` and rendered ahead of `diff_stat` in the Dashboard. `contract_change` decisions always enforce a sticky human acknowledgment hold (`Ack & Merge` / `Ack & Done`), including during merge-conflict resolution. Conflict escalation A/B prompts include recorded decisions from both competing cards.
 
 ## MCP tools
 
 - `board_list` — list active cards
-- `board_create_card` — create a card or one-level subtask
+- `board_create_card` — create a card or one-level subtask (with fan-in `depends_on_ids`; worker-originated calls are forced under `HUGIN_CARD_ID` as `agent_derived`/`medium`, inherit parent `workspace_dir`, and auto-start only isolated `ovnfs_ephemeral` children)
 - `board_get_card` — read card state, timeline, and overlap information
-- `board_respawn` — restart a worker with an attempt handoff brief
-- `card_append_note` — append a timeline note
-- `card_submit_evidence` — submit deterministic test or commit evidence
+- `board_respawn` — restart a worker with an attempt handoff brief (forbidden inside worker context)
+- `card_append_note` — append a timeline note (worker notes are clamped to `medium` trust)
+- `card_submit_evidence` — submit deterministic test/commit evidence and optional structured `decisions` (scoped to own card when `HUGIN_CARD_ID` is set)
 - `card_request_decision` — pause a card and ask for a human decision
 - `card_flag_conflict` — declare touched paths and detect overlapping work
 

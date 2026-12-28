@@ -68,13 +68,13 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     And the Tern worker turn ends with the error "provider overloaded"
     Then card "HUG-1" is "failed"
 
-  Scenario: Evidence submitted during the turn keeps the card done
+  Scenario: Evidence submitted during the turn keeps an unmerged checkout in needs_review
     Given Tern is available
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
     And the worker submits passing evidence for "HUG-1"
     And the Tern worker finishes its turn with "evidence sent"
-    Then card "HUG-1" is "done"
+    Then card "HUG-1" is "needs_review"
     And the persisted report of "HUG-1" contains "evidence sent"
 
   Scenario: Block closes the session and Unblock resumes it with the human note

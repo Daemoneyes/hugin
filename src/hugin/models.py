@@ -15,6 +15,7 @@ ISOLATION_ALIASES = {"ovnfs": "ovnfs_mergeable"}
 _PLAYBOOK_PATH = re.compile(r"prompts/[\w.-]+\.md")
 _PLAYBOOK_KINDS = {
     "prompts/research.md": "SPIKE",
+    "prompts/orchestrate.md": "SPIKE",
     DEFAULT_PLAYBOOK: "FEAT",
     "prompts/rca.md": "RCA",
     "prompts/review.md": "REVIEW",
@@ -24,6 +25,20 @@ _FALLBACK_KIND = "FEAT"
 _BUG_TITLE = re.compile(r"\b(?:fix(?:es|ed)?|bug(?:s|fix(?:es)?)?|hotfix)\b", re.IGNORECASE)
 # Conflict-resolution turns a worker gets (the second on a stronger preset) before a human is asked.
 MERGE_RESOLVE_ATTEMPTS = 2
+# Allowed categories for structured tradeoff decisions recorded by workers.
+DECISION_CATEGORIES = (
+    "reuse_vs_new",
+    "contract_change",
+    "behavior_boundary",
+    "scope_cut",
+    "assumption",
+)
+_DECISION_KEYS = frozenset({"category", "choice", "alternatives", "reason", "risk", "needs_human_ack"})
+# Operational caps for structured decision records and upstream context slices.
+MAX_DECISION_ITEMS = 20
+MAX_DECISION_FIELD_CHARS = 500
+UPSTREAM_SLICE_SUMMARY_CHARS = 240
+UPSTREAM_SLICE_TOTAL_CHARS = 1800
 
 
 def is_playbook_path(value: str) -> bool:
@@ -102,6 +117,85 @@ class TimelineEntry:
 
 
 @dataclass(slots=True)
+class DecisionItem:
+    """One structured tradeoff or implicit decision recorded during a card's execution."""
+
+    category: str
+    choice: str
+    alternatives: str
+    reason: str
+    risk: str
+    needs_human_ack: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "category": self.category,
+            "choice": self.choice,
+            "alternatives": self.alternatives,
+            "reason": self.reason,
+            "risk": self.risk,
+            "needs_human_ack": self.needs_human_ack,
+        }
+
+
+def parse_decisions(raw: Any) -> list[DecisionItem]:
+    """Strictly validate and normalize structured decision items from MCP or JSON storage."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("decisions must be a list of decision objects")
+    if len(raw) > MAX_DECISION_ITEMS:
+        raise ValueError(f"decisions exceeds limit of {MAX_DECISION_ITEMS} items")
+    items: list[DecisionItem] = []
+    for entry in raw:
+        if isinstance(entry, DecisionItem):
+            item = entry
+        elif isinstance(entry, dict):
+            unknown = set(entry.keys()) - _DECISION_KEYS
+            if unknown:
+                raise ValueError(f"unknown decision field(s): {', '.join(sorted(unknown))}")
+            missing = _DECISION_KEYS - set(entry.keys())
+            if missing:
+                raise ValueError(f"missing decision field(s): {', '.join(sorted(missing))}")
+            ack = entry["needs_human_ack"]
+            if not isinstance(ack, bool):
+                raise ValueError("needs_human_ack must be a JSON boolean")
+            category = str(entry["category"]).strip()
+            if category not in DECISION_CATEGORIES:
+                raise ValueError(
+                    f"invalid decision category {category!r}; expected one of {', '.join(DECISION_CATEGORIES)}"
+                )
+            item = DecisionItem(
+                category=category,
+                choice=str(entry["choice"]).strip()[:MAX_DECISION_FIELD_CHARS],
+                alternatives=str(entry["alternatives"]).strip()[:MAX_DECISION_FIELD_CHARS],
+                reason=str(entry["reason"]).strip()[:MAX_DECISION_FIELD_CHARS],
+                risk=str(entry["risk"]).strip()[:MAX_DECISION_FIELD_CHARS],
+                needs_human_ack=ack,
+            )
+        else:
+            raise ValueError("each decision entry must be an object")
+        if item.category not in DECISION_CATEGORIES:
+            raise ValueError(
+                f"invalid decision category {item.category!r}; expected one of {', '.join(DECISION_CATEGORIES)}"
+            )
+        if not isinstance(item.needs_human_ack, bool):
+            raise ValueError("needs_human_ack must be a boolean")
+        # Contract changes always require explicit human acknowledgment regardless of caller flag.
+        if item.category == "contract_change" and not item.needs_human_ack:
+            item = DecisionItem(
+                category=item.category,
+                choice=item.choice,
+                alternatives=item.alternatives,
+                reason=item.reason,
+                risk=item.risk,
+                needs_human_ack=True,
+            )
+        items.append(item)
+    return items
+
+
+@dataclass(slots=True)
 class Evidence:
     commit_sha: str
     test_cmd: str
@@ -109,6 +203,7 @@ class Evidence:
     summary: str
     diff_stat: str = ""
     diff_text: str = ""
+    decisions: list[DecisionItem] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +213,7 @@ class Evidence:
             "summary": self.summary,
             "diff_stat": self.diff_stat,
             "diff": self.diff_text or self.diff_stat,
+            "decisions": [d.to_dict() for d in self.decisions],
         }
 
 
@@ -221,6 +317,9 @@ class Card:
     project_prefix: str = "HUG"
     merge_attempt: int = 0
     merge_conflicts: list[MergeConflict] = field(default_factory=list)
+    depends_on_ids: list[str] = field(default_factory=list)
+    decisions: list[DecisionItem] = field(default_factory=list)
+    decision_ack_required: bool = False
 
     @property
     def project(self) -> str:
@@ -262,6 +361,9 @@ class Card:
             "status": self.status.value,
             "parent_id": self.parent_id,
             "depends_on": self.depends_on_id,
+            "depends_on_ids": list(self.depends_on_ids),
+            "decisions": [d.to_dict() for d in self.decisions],
+            "decision_ack_required": self.decision_ack_required,
             "dimmed": self.dimmed,
             "preset": self.preset,
             "recommended_preset": self.recommended_preset,
