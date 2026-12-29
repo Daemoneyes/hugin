@@ -74,3 +74,19 @@ Whenever a change alters MCP tool schemas, card state transitions, trust boundar
 2. **Playbooks & Prompt Registry**: affected files under `config/defaults/prompts/` plus any new playbook entries in `src/hugin/models.py` (`_PLAYBOOK_KINDS`) and `src/hugin/server.py` (`DEFAULT_PROMPTS`).
 3. **Architecture & User Docs**: `DESIGN.md` (state machine, trust lattice, schema, UI invariants) and `README.md` (user-facing workflows, commands, setup).
 4. **Milestone Tracking**: `TODO.md` / `tests/features/*.feature` (reflect final shipped behavior; note any intentionally deferred items).
+
+---
+
+## 5. Upgrade & Local Process Restart Checklist
+
+Every agent session spawns its own long-lived stdio `python -m hugin.cli mcp` child process, which does **not** hot-reload code changes after a `git pull`.
+
+After upgrading `hugin` (especially when SQLite schema migrations change `cards` columns):
+
+1. **Stop/reconnect all stale `hugin.cli mcp` processes** before issuing MCP calls — otherwise older stdio processes query dropped/renamed columns and fail with `MCP error -32000: No item with that key`:
+   ```bash
+   pkill -f 'hugin\.cli mcp' || true
+   # In each active session: o2ctl mcp reconnect hugin (or restart the session)
+   ```
+2. **Restart `hugin.cli serve`** if its start time precedes the upgraded commit.
+3. **Avoid concurrent startup races**: `migrate_schema()` executes `UPDATE` statements on startup, so starting a new `hugin.cli mcp` while `hugin.cli serve` holds a write lock can fail with `sqlite3.OperationalError: database is locked` — retry once the write lock clears or stop stale processes first.
