@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -14,7 +15,14 @@ from hugin.adapters import (
     classify_provider_error,
 )
 from hugin.config import RuntimeSettings, load_prompt_text, load_settings
-from hugin.merge import ConflictHandoff, MergeQueue, escalation_question, next_preset, resolution_prompt
+from hugin.merge import (
+    ConflictHandoff,
+    MergeQueue,
+    escalation_question,
+    next_preset,
+    resolution_prompt,
+    reviewed_head_drift,
+)
 from hugin.models import (
     MERGE_RESOLVE_ATTEMPTS,
     MERGE_STATUSES,
@@ -28,6 +36,7 @@ from hugin.models import (
     TrustLevel,
 )
 from hugin.notifications import notify_human
+from hugin.review import GateResult, ReviewGate, fix_prompt, git_patch
 from hugin.sessions import SessionBackend, default_backends, shell_command
 from hugin.store import BoardStore
 from hugin.workspaces import OvnfsManager, WorkspaceManager
@@ -38,6 +47,15 @@ _BOILERPLATE_ACTORS = frozenset({"You (Approve)", "You (Merge & Done)", "You (Fo
 DEFAULT_LOGS_DIR = Path.home() / ".local" / "share" / "hugin" / "logs"
 TAKEOVER_BLOCK_REASON = "Taken over in an interactive session; unblock to hand it back to a worker."
 TRANSIENT_BACKOFF_SECONDS = (60.0, 120.0, 240.0)
+
+
+@dataclass(frozen=True, slots=True)
+class _GatedTurn:
+    result: GateResult
+    # The worker had already recorded its evidence and moved the card to Needs Review.
+    held: bool
+    retry: bool
+    summary: str
 
 
 class WorkerRunner:
@@ -67,6 +85,7 @@ class WorkerRunner:
         self.logs_dir = logs_dir or DEFAULT_LOGS_DIR
         self.on_update = on_update
         self.backends = list(backends) if backends is not None else default_backends(adapter, self.settings)
+        self.gate = ReviewGate(adapter, self.settings, config_dir)
         self._lock = threading.Lock()
         # One thread and cancel flag per run; setting the flag voids the run at any stage.
         self._active_runs: dict[str, tuple[threading.Thread, threading.Event]] = {}
@@ -224,11 +243,24 @@ class WorkerRunner:
             if card.active_checkout_path:
                 self.store.clear_active_workspace(card_id)
             return self.store.get_card(card_id) or card
-        if not self.is_mergeable(card):
+        ovnfs = self.workspaces.ovnfs_for(card.active_provider)
+        if not self.is_mergeable(card) or ovnfs is None:
             raise ValueError(f"card {card_id} has no ovnfs checkout to merge; use Done")
+        if drift := self._head_drift(card, ovnfs):
+            raise ValueError(f"card {card_id}: {drift}")
         card = self._stop_after(card_id, lambda: self.store.begin_merge(card_id))
         self._enqueue_merge(card)
         return card
+
+    def _head_drift(self, card: Card, ovnfs: OvnfsManager) -> str:
+        """The reviewed-SHA lock: non-empty when the checkout moved past the commit in the evidence."""
+        if card.evidence is None:
+            return ""
+        return reviewed_head_drift(
+            Path(card.active_checkout_path),
+            card.evidence.commit_sha,
+            partial(ovnfs.changed_paths, card.id, self._card_base_dir(card)),
+        )
 
     def _enqueue_merge(self, card: Card) -> None:
         self._merges.put(str(self._card_base_dir(card).resolve()), card.id)
@@ -259,6 +291,11 @@ class WorkerRunner:
 
     def _apply_merge(self, card: Card, ovnfs: OvnfsManager) -> None:
         base_dir = self._card_base_dir(card)
+        # Checked again here: the checkout can move while the card waits in the queue.
+        if drift := self._head_drift(card, ovnfs):
+            self.store.abort_merge(card.id, drift)
+            self._notify(f"{card.id} not merged: checkout HEAD moved since review")
+            return
         result = ovnfs.apply_checkout(card.id, base_dir)
         if result.ok:
             done = self.store.complete_merge(card.id, base_dir=str(base_dir.resolve()), paths=result.applied)
@@ -380,7 +417,7 @@ class WorkerRunner:
             run[1].set()
 
     def _end_sessions(self, card_id: str) -> bool:
-        stopped = [backend.stop(card_id) for backend in self.backends]
+        stopped = [backend.stop(card_id) for backend in (*self.backends, self.gate.backend)]
         return any(stopped)
 
     def _stop_after(self, card_id: str, transition: Callable[[], Card]) -> Card:
@@ -402,24 +439,35 @@ class WorkerRunner:
     ) -> bool:
         """Start a worker thread for a card awaiting a turn; returns False when nothing was started."""
         with self._lock:
-            existing = self._active_runs.get(card_id)
-            # A cancelled run that is still winding down never blocks its replacement.
-            if existing is not None and existing[0].is_alive() and not existing[1].is_set():
-                return False
-            # Read under the lock: a hold applied after the caller last looked must win.
-            card = self.store.get_card(card_id)
-            if card is None or card.status not in WORKER_STATUSES:
-                return False
-            cancel = threading.Event()
-            t = threading.Thread(
-                target=self._run_worker,
-                args=(card_id, cancel, reset_ovnfs, handoff, resume, resume_note),
-                daemon=True,
-                name=f"hugin-worker-{card_id}",
-            )
-            self._active_runs[card_id] = (t, cancel)
-            t.start()
-            return True
+            return self._dispatch_locked(card_id, reset_ovnfs, handoff, resume, resume_note)
+
+    def _dispatch_locked(
+        self,
+        card_id: str,
+        reset_ovnfs: bool,
+        handoff: AttemptHandoff | None,
+        resume: bool,
+        resume_note: str,
+        fix: str = "",
+    ) -> bool:
+        existing = self._active_runs.get(card_id)
+        # A cancelled run that is still winding down never blocks its replacement.
+        if existing is not None and existing[0].is_alive() and not existing[1].is_set():
+            return False
+        # Read under the lock: a hold applied after the caller last looked must win.
+        card = self.store.get_card(card_id)
+        if card is None or card.status not in WORKER_STATUSES:
+            return False
+        cancel = threading.Event()
+        t = threading.Thread(
+            target=self._run_worker,
+            args=(card_id, cancel, reset_ovnfs, handoff, resume, resume_note, fix),
+            daemon=True,
+            name=f"hugin-worker-{card_id}",
+        )
+        self._active_runs[card_id] = (t, cancel)
+        t.start()
+        return True
 
     def wait_for(self, card_id: str, timeout: float = 30.0) -> None:
         with self._lock:
@@ -435,10 +483,13 @@ class WorkerRunner:
         handoff: AttemptHandoff | None,
         resume: bool,
         resume_note: str,
+        fix: str,
     ) -> None:
         attempt_id: str | None = None
         # Set when the turn leaves a merge for the queue to continue.
         follow_up: Card | None = None
+        # Set when the review gate sends the findings back to the worker.
+        next_fix = ""
         resolving = False
         try:
             card = self.store.get_card(card_id)
@@ -470,7 +521,7 @@ class WorkerRunner:
 
             backend = next(b for b in self.backends if b.can_start())
             self.store.set_active_workspace(card_id, checkout_path=str(cwd), provider=provider)
-            prompt = self._build_prompt(
+            prompt = fix or self._build_prompt(
                 card,
                 handoff=handoff,
                 provider=provider,
@@ -556,6 +607,17 @@ class WorkerRunner:
             out_path, err_path = self._persist_logs(card_id, attempt_id, res.full_stdout, res.full_stderr)
             ovnfs = self.workspaces.ovnfs_for(provider) if resolving else None
             unresolved = ovnfs.list_conflict_files(cwd) if ovnfs else []
+            gated = (
+                self._gate_turn(
+                    card_id,
+                    cwd=cwd,
+                    provider=provider,
+                    log_prefix=self.logs_dir / card_id / attempt_id,
+                    cancel=cancel,
+                )
+                if res.exit_code == 0 and not resolving
+                else None
+            )
 
             # Checked and applied atomically so a late result never overwrites a stop or a human hold.
             with self._lock:
@@ -577,6 +639,33 @@ class WorkerRunner:
                         outcome, toast = "resolved", f"{card_id} conflict resolved; merging"
                     else:
                         outcome, toast = "resolution_failed", f"{card_id} conflict resolution failed"
+                elif gated is not None and current.status == CardStatus.RUNNING:
+                    self.store.set_output_path(card_id, out_path)
+                    report = "\n\n".join(p for p in (gated.result.report, gated.summary) if p)
+                    if gated.retry:
+                        current = self.store.begin_review_round(card_id, report)
+                        rounds = self.settings.review.rounds
+                        next_fix = fix_prompt(current, report, rounds)
+                        outcome = "review_fix"
+                        toast = f"{card_id} review gate failed; fix round {current.review_round}/{rounds}"
+                    else:
+                        if not gated.held:
+                            self.store.mark_needs_review(
+                                card_id=card_id,
+                                commit_sha=res.commit_sha,
+                                test_cmd=res.test_cmd,
+                                summary=res.summary,
+                                output_path=out_path,
+                                diff_stat=res.diff_stat,
+                            )
+                        settled = self.store.settle_review(
+                            card_id,
+                            report,
+                            check_cmd=self.settings.review.check_cmd,
+                            check_exit=gated.result.check_exit,
+                        )
+                        self._notify_human(settled)
+                        outcome, toast = "needs_review", f"{card_id} review gate {gated.result.verdict}"
                 elif current.status != CardStatus.RUNNING and not current.awaiting_decision:
                     # Settled during the turn (e.g. MCP evidence): that verdict stands.
                     self.store.set_output_path(card_id, out_path)
@@ -640,9 +729,52 @@ class WorkerRunner:
                 run = self._active_runs.get(card_id)
                 if run is not None and run[0] is threading.current_thread():
                     del self._active_runs[card_id]
+                # Same critical section, so the scheduler cannot slip in a turn without the findings.
+                if next_fix and not cancel.is_set():
+                    self._dispatch_locked(card_id, False, None, True, "", next_fix)
             # Queued only now, so the next turn is not refused as a duplicate of this one.
             if follow_up is not None:
                 self._enqueue_merge(follow_up)
+
+    def _gate_turn(
+        self,
+        card_id: str,
+        *,
+        cwd: Path,
+        provider: str,
+        log_prefix: Path,
+        cancel: threading.Event,
+    ) -> _GatedTurn | None:
+        """Run the configured review gate on a clean turn; None when it does not apply."""
+        review = self.settings.review
+        if not review.active:
+            return None
+        with self._lock:
+            card = self.store.get_card(card_id)
+            if cancel.is_set() or card is None or card.isolation == "ovnfs_ephemeral":
+                return None
+            held = card.status == CardStatus.NEEDS_REVIEW
+            if held:
+                # Not mergeable while it is being checked.
+                card = self.store.hold_for_review_gate(card_id)
+            elif card.status != CardStatus.RUNNING:
+                return None
+        base_dir = self._card_base_dir(card)
+        ovnfs = self.workspaces.ovnfs_for(provider)
+        patch = partial(ovnfs.diff_patch, card_id, base_dir) if ovnfs else partial(git_patch, cwd, base_dir)
+        # The worker's turn succeeded: a broken gate goes to the human, not to a failed card.
+        try:
+            result = self.gate.evaluate(card, cwd=cwd, patch=patch, log_prefix=log_prefix, cancel=cancel)
+        except Exception as exc:
+            result = GateResult("inconclusive", f"Review gate error: {exc}")
+        retry = result.verdict == "failed" and card.review_round < review.rounds
+        summary = ""
+        if not retry:
+            try:
+                summary = self.gate.summarize(card, cwd=cwd, patch=patch, log_prefix=log_prefix, cancel=cancel)
+            except Exception as exc:
+                summary = f"Summary pass failed: {exc}"
+        return _GatedTurn(result=result, held=held, retry=retry, summary=summary)
 
     def cleanup_ephemeral_if_needed(self, card: Card) -> None:
         """Remove ephemeral virtual workspace ONLY after the human marks the card Done or Rejected."""

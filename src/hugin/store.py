@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS cards (
     merge_attempt INTEGER NOT NULL DEFAULT 0,
     merge_conflicts TEXT NOT NULL DEFAULT '[]',
     decisions_json TEXT NOT NULL DEFAULT '[]',
-    decision_ack_required INTEGER NOT NULL DEFAULT 0
+    decision_ack_required INTEGER NOT NULL DEFAULT 0,
+    review_round INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS card_dependencies (
@@ -235,6 +236,7 @@ class BoardStore:
             "merge_conflicts": "TEXT NOT NULL DEFAULT '[]'",
             "decisions_json": "TEXT NOT NULL DEFAULT '[]'",
             "decision_ack_required": "INTEGER NOT NULL DEFAULT 0",
+            "review_round": "INTEGER NOT NULL DEFAULT 0",
         }
         for col, spec in migrations.items():
             if col not in existing:
@@ -456,6 +458,7 @@ class BoardStore:
             depends_on_ids=dep_ids,
             decisions=decisions,
             decision_ack_required=ack_req,
+            review_round=int(row["review_round"]),
         )
 
     def _next_card_id(self, project_id: str, prefix: str) -> str:
@@ -1211,7 +1214,7 @@ class BoardStore:
                 """
                 UPDATE cards
                 SET status = ?, blocked_reason = '', feedback_question = NULL, dimmed = 0, merge_attempt = ?,
-                    updated_at = ?, status_changed_at = ?, version = version + 1
+                    review_round = 0, updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
                 (
@@ -1535,7 +1538,7 @@ class BoardStore:
                 """
                 UPDATE cards
                 SET status = ?, dimmed = 0, preset = ?, blocked_reason = '', feedback_question = NULL,
-                    merge_attempt = 0,
+                    merge_attempt = 0, review_round = 0,
                     updated_at = ?, status_changed_at = ?, version = version + 1
                 WHERE id = ?
                 """,
@@ -1667,6 +1670,37 @@ class BoardStore:
                 merge_attempt=0,
                 merge_conflicts="[]",
                 decision_ack_required=0,
+            )
+
+    def hold_for_review_gate(self, card_id: str) -> Card:
+        """Take back a card the worker already moved to Needs Review while the gate checks its turn."""
+        with self._lock:
+            return self._transition(
+                card_id, CardStatus.RUNNING, text="Review gate running.", actor="Review Gate", kind="ai"
+            )
+
+    def begin_review_round(self, card_id: str, report: str) -> Card:
+        """Count one automatic fix turn and keep the card running for it."""
+        with self._lock:
+            return self._transition(
+                card_id,
+                CardStatus.RUNNING,
+                text=report,
+                actor="Review Gate",
+                kind="ai",
+                review_round=self._require(card_id).review_round + 1,
+            )
+
+    def settle_review(self, card_id: str, report: str, *, check_cmd: str = "", check_exit: int = 0) -> Card:
+        """Hand a gated card to the human; a failed check turns its evidence red, which blocks merging."""
+        with self._lock:
+            evidence = self._require(card_id).evidence
+            columns: dict[str, str | int | None] = {}
+            if check_exit and evidence is not None:
+                red = replace(evidence, exit_code=check_exit, test_cmd=check_cmd)
+                columns = {"evidence_json": json.dumps(asdict(red), ensure_ascii=False), "last_exit_code": check_exit}
+            return self._transition(
+                card_id, CardStatus.NEEDS_REVIEW, text=report, actor="Review Gate", kind="ai", **columns
             )
 
     def begin_resolution(self, card_id: str, *, attempt: int, preset: str) -> Card | None:

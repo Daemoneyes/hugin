@@ -109,6 +109,17 @@ class HarnessAdapter(ABC):
     ) -> WorkerRunResult:
         """Execute one headless turn for a card and return full output + objective exit evidence."""
 
+    def run_review(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        """One headless read-only pass in a fresh session; harnesses that cannot enforce that refuse."""
+        raise NotImplementedError(f"the {self.name} harness has no read-only review mode")
+
 
 class InteractiveHarnessAdapter(HarnessAdapter):
     """A harness with a terminal UI that a session backend can host and a human can join."""
@@ -165,6 +176,16 @@ class MockAdapter(HarnessAdapter):
             full_stderr="" if self._exit_code == 0 else f"{stderr}\n",
             provider_error=classify_provider_error(f"{self._summary}\n{stderr}"),
         )
+
+    def run_review(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        return self.run_card(card, cwd=cwd, prompt=prompt, on_spawn=on_spawn)
 
 
 def _git_head_sha(cwd: str) -> str:
@@ -275,6 +296,23 @@ class OmpAdapter(InteractiveHarnessAdapter):
             full_stderr=stderr,
             provider_error=classify_provider_error(f"{summary}\n{stdout}\n{stderr}"),
         )
+
+    def run_review(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+    ) -> WorkerRunResult:
+        if self._dry_run_result is not None or not self._live:
+            return self.run_card(card, cwd=cwd, prompt=prompt, on_spawn=on_spawn)
+        # --no-tools keeps only the listed readers: no shell, no edits, no MCP (so no board writes).
+        cmd = ["omp", "-p", "--no-session", "--no-tools", "--tools=read,grep,glob"]
+        cmd.extend(self._model_flags(card.preset))
+        cmd.append(prompt)
+        return self._run_process(card, cmd, cwd=cwd, on_spawn=on_spawn)
+
     def run_card(
         self,
         card: Card,
@@ -296,6 +334,16 @@ class OmpAdapter(InteractiveHarnessAdapter):
                 full_stdout=f"# Dry-Run Output ({card.id})\nNo live worker executed.\n",
             )
         cmd = self.build_command(card, cwd=cwd, prompt=prompt, resume=resume)
+        return self._run_process(card, cmd, cwd=cwd, on_spawn=on_spawn)
+
+    def _run_process(
+        self,
+        card: Card,
+        cmd: list[str],
+        *,
+        cwd: str,
+        on_spawn: Callable[[subprocess.Popen[str]], None] | None,
+    ) -> WorkerRunResult:
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,

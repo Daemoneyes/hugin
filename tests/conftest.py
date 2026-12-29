@@ -334,7 +334,8 @@ def save():
 
 
 def tree(base):
-    return {{p.relative_to(base).as_posix(): p.read_text() for p in Path(base).rglob("*") if p.is_file()}}
+    files = (p for p in Path(base).rglob("*") if p.is_file() and ".git" not in p.relative_to(base).parts)
+    return {{p.relative_to(base).as_posix(): p.read_text() for p in files}}
 
 
 verb = args[0]
@@ -354,7 +355,13 @@ elif verb == "rm":
     shutil.rmtree(found["path"])
     save()
 elif verb == "diff":
-    print("")
+    checkout = state["checkouts"][args[1]]
+    ours, base = tree(checkout["path"]), checkout["base"]
+    changed = sorted(rel for rel in set(ours) | set(base) if ours.get(rel) != base.get(rel))
+    if "--name-only" in args:
+        print("\\n".join(changed))
+    elif "-p" in args:
+        print("\\n".join(f"--- a/{{rel}}\\n+++ b/{{rel}}\\n+{{ours.get(rel, '')}}" for rel in changed))
 elif verb in ("apply", "pull"):
     if state["broken"]:
         sys.exit("daemon unavailable")

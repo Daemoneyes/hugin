@@ -50,6 +50,7 @@ stateDiagram-v2
   [*] --> awaiting_approval
   awaiting_approval --> running: Approve (create isolated checkout)
   running --> needs_review: Turn finishes + gates pass
+  running --> running: Review gate fix round
   running --> blocked: Block / card_request_decision
   blocked --> running: Unblock & Resume
   needs_review --> running: Send & Resume
@@ -63,24 +64,34 @@ stateDiagram-v2
 
 Every `needs_review` / `failed` reply bar runs **Send & Resume** against the card's original session rather than leaving an inert note. `Blocked` cards are never auto-deleted.
 
-## Review architecture (planned config hooks)
+## Review gate
 
-Hugin owns review **orchestration and configuration**, not domain-specific checklists. Review rules live in external pluggable skills/playbooks configured in `hugin.toml`:
-
-- **Tier 1 (lightweight summary):** Runs when a card enters `needs_review` to summarize what changed, the `diff --stat`, verification gates run, and remaining risks.
-- **Tier 2 (independent deep review):** Runs in a fresh read-only context (never the author worker's session) on demand or automatically for high-risk changes. Additional parallel review lenses (e.g. adversarial correctness, database, network, cache/Redis) can be attached as external skills without changing Hugin core.
+Hugin owns review **orchestration and configuration**, not domain-specific checklists. Review rules are prompt files configured in `hugin.toml`. Nothing runs automatically by default.
 
 ```toml
-[review]
-tier1_skill = ""           # Optional lightweight PR/card summary skill
-tier2_preset = "deep"      # Preset used for independent review passes
-tier2_mode = "on_demand"   # "off" | "on_demand" | "auto"
-tier2_lenses = []          # Pluggable read-only skills/prompts run in parallel
+[review]                            # keep this table last in hugin.toml
+check_cmd = ""                      # shell command run in the checkout after a worker turn
+tier1_skill = ""                    # prompt summarizing the change on the card timeline
+tier2_mode = "on_demand"            # "off" | "on_demand" (Deep Review button) | "auto"
+tier2_preset = "deep"               # preset for review passes
+tier2_lenses = []                   # extra review prompts run in parallel with prompts/review.md
+rounds = 2                          # automatic fix turns before the card goes to the human
+must_fix = ["critical", "high"]     # severities that fail the gate
 ```
+
+The gate runs after a clean worker turn on any card that is not ephemeral research. The card stays `running` meanwhile, and the whole turn plus gate is bounded by `worker_timeout_seconds`.
+
+1. `check_cmd` runs first; a non-zero exit fails the gate and skips the reviewers.
+2. In `auto` mode each review prompt runs in a fresh session limited to `read`/`grep`/`glob` (no shell, edits or board tools) over the card's patch.
+3. The severity gate is deterministic: pre-existing findings are excluded, findings without proof are downgraded to `low`, and any finding in `must_fix` fails it.
+4. A failed gate sends the findings back to the worker's session, up to `rounds` times. Human `Unblock` / `Send & Resume` / `Respawn` restores the budget.
+5. When the rounds are spent the card reaches `needs_review` with the findings on its timeline. A failing `check_cmd` also turns the evidence red, so `Merge & Done` is refused; reviewer findings are advice the human may overrule. Unusable reviewer output is reported, never looped on.
 
 ## Merge Queue
 
 A card isolated as `ovnfs_mergeable` offers **Merge & Done** once it is in `Needs Review`. Merges run one at a time per repository with `ovnfs apply --atomic`; when the merge is clean and the card's gates passed, the card becomes `done` and its checkout is removed. **Done without merging** leaves the checkout unapplied.
+
+**Reviewed-SHA lock:** `Merge & Done` is refused when the checkout HEAD no longer matches the `commit_sha` in the evidence, both on click and again when the queued merge starts. For a checkout of a plain folder, one of the git repositories holding the changes must still be at that commit. Evidence without a commit SHA is not locked.
 
 On a conflict the main folder is left untouched. Hugin pulls the folder's newer files into the card's own checkout (`resolving_conflict`) and the same worker resolves them and reruns the gates before the card is queued again. A second attempt runs on the next model preset (`preset_escalation` in `hugin.toml`) with a compact Conflict Handoff Brief: conflicted files, `stderr_tail`, both cards' structured summaries, a `trust=medium` boundary note, and read-only log file pointers for both cards (full transcripts are never inlined). If that also fails, or the two changes contradict each other, the card is blocked with a plain A-or-B question; answering it resumes the merge.
 

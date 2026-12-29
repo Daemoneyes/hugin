@@ -10,6 +10,35 @@ from pathlib import Path
 from hugin.router import RoutesConfig, load_routes_toml
 
 SESSION_BACKEND_CHOICES = ("auto", "subprocess")
+TIER2_MODES = ("off", "on_demand", "auto")
+# Ordered from worst to mildest; unproven findings are downgraded to the last one.
+REVIEW_SEVERITIES = ("critical", "high", "medium", "low")
+
+
+@dataclass(slots=True)
+class ReviewSettings:
+    """The `[review]` table of hugin.toml; the defaults run no automatic gate."""
+
+    tier1_skill: str = ""
+    tier2_mode: str = "on_demand"
+    tier2_preset: str = "deep"
+    tier2_lenses: list[str] = field(default_factory=list)
+    check_cmd: str = ""
+    rounds: int = 2
+    must_fix: list[str] = field(default_factory=lambda: ["critical", "high"])
+
+    def __post_init__(self) -> None:
+        if self.tier2_mode not in TIER2_MODES:
+            raise ValueError(f"review.tier2_mode must be one of {TIER2_MODES}, got {self.tier2_mode!r}")
+        if self.rounds < 0:
+            raise ValueError(f"review.rounds must not be negative, got {self.rounds}")
+        if unknown := set(self.must_fix) - set(REVIEW_SEVERITIES):
+            raise ValueError(f"review.must_fix has unknown severities: {sorted(unknown)}")
+
+    @property
+    def active(self) -> bool:
+        """Whether anything runs automatically after a worker turn."""
+        return bool(self.check_cmd or self.tier1_skill) or self.tier2_mode == "auto"
 
 
 @dataclass(slots=True)
@@ -30,6 +59,7 @@ class RuntimeSettings:
     worker_timeout_seconds: float = 3600.0
     notify_cmd: str = ""
     preset_escalation: list[str] = field(default_factory=lambda: ["cheap", "standard", "deep"])
+    review: ReviewSettings = field(default_factory=ReviewSettings)
 
     def __post_init__(self) -> None:
         if self.session_backend not in SESSION_BACKEND_CHOICES:
@@ -112,7 +142,18 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
     if path is None:
         return defaults
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    review = raw.get("review", {})
+    base = defaults.review
     return RuntimeSettings(
+        review=ReviewSettings(
+            tier1_skill=str(review.get("tier1_skill", base.tier1_skill)),
+            tier2_mode=str(review.get("tier2_mode", base.tier2_mode)),
+            tier2_preset=str(review.get("tier2_preset", base.tier2_preset)),
+            tier2_lenses=[str(x) for x in review.get("tier2_lenses", base.tier2_lenses)],
+            check_cmd=str(review.get("check_cmd", base.check_cmd)),
+            rounds=int(review.get("rounds", base.rounds)),
+            must_fix=[str(x).lower() for x in review.get("must_fix", base.must_fix)],
+        ),
         done_archive_after_hours=float(raw.get("done_archive_after_hours", defaults.done_archive_after_hours)),
         blocked_dim_after_hours=float(raw.get("blocked_dim_after_hours", defaults.blocked_dim_after_hours)),
         scheduler_poll_seconds=float(raw.get("scheduler_poll_seconds", defaults.scheduler_poll_seconds)),

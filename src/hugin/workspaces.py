@@ -114,6 +114,29 @@ class OvnfsManager:
         )
         return proc.stdout.strip() if proc.returncode == 0 else ""
 
+    def changed_paths(self, card_id: str, base_dir: Path | None = None) -> list[str]:
+        """Paths the card changed, relative to its checkout root."""
+        return self._diff_card_checkout(card_id, base_dir, "--name-only").splitlines()
+
+    def diff_patch(self, card_id: str, base_dir: Path | None = None) -> str:
+        return self._diff_card_checkout(card_id, base_dir, "-p")
+
+    def _diff_card_checkout(self, card_id: str, base_dir: Path | None, flag: str) -> str:
+        path = self.find_checkout_path(card_id, base_dir)
+        if path is None:
+            raise RuntimeError(f"no ovnfs checkout found for {card_id}")
+        proc = subprocess.run(
+            [self.binary, "diff", path.name, flag],
+            text=True,
+            errors="replace",
+            capture_output=True,
+            timeout=PROVIDER_CMD_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"ovnfs diff failed: {proc.stderr.strip()}")
+        return proc.stdout
+
     def apply_checkout(self, card_id: str, base_dir: Path | None = None) -> MergeResult:
         """Merge the card checkout into its folder; all or nothing, so the folder never gets markers."""
         return self._merge_card_checkout("apply", card_id, base_dir, "--atomic")

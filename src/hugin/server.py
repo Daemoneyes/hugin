@@ -446,7 +446,7 @@ function renderDetail(){
   const briefOpen=BRIEF_OPEN.has(c.id);
   const briefClass=c.description_long&&!briefOpen?'brief md brief-clamped':'brief md';
   const brief=c.description?`<div class="${briefClass}">${c.description_html||`<p>${esc(c.description)}</p>`}</div>${c.description_long?`<button class="brief-toggle" aria-expanded="${briefOpen}" onclick="toggleBrief('${esc(c.id)}')">${briefOpen?'Collapse brief ▴':'Show full brief ▾'}</button>`:''}`:'';
-  const deepReview=c.status==='needs_review'?`<button class="btn" style="padding:2px 7px;font-size:11px" onclick="event.stopPropagation();doAction('deep_review','${esc(c.id)}')">Deep Review</button>`:'';
+  const deepReview=c.status==='needs_review'&&STATE.review_mode!=='off'?`<button class="btn" style="padding:2px 7px;font-size:11px" onclick="event.stopPropagation();doAction('deep_review','${esc(c.id)}')">Deep Review</button>`:'';
   const actionRow=c.status==='done'?doneButtons(c):`${doneButtons(c)}${deepReview}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button>${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
   const blockedClass=c.status==='blocked'?'blocked-card':'';
   const parentChip=c.parent_id?`<button class="pill pill-muted" title="Select parent card" onclick="SELECTED_ID='${esc(c.parent_id)}';renderAll()">Parent: ${esc(c.parent_id)}</button>`:'';
@@ -598,6 +598,7 @@ class HuginHTTPServer(ThreadingHTTPServer):
         preset_specs = load_presets(self.config_dir)
         return {
             "dnd_mode": self.dnd_mode,
+            "review_mode": self.settings.review.tier2_mode,
             "cards": [self._card_view(c) for c in self.store.list_cards(include_archived=False)],
             "overrides": self.store.list_overrides(),
             "presets": [[p.name, p.label] for p in preset_specs.values()],
@@ -819,6 +820,9 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                         raise ValueError(f"card {cid} not found")
                     if parent.status != CardStatus.NEEDS_REVIEW:
                         raise ValueError(f"card {cid} is not ready for review")
+                    review = self.server.settings.review
+                    if review.tier2_mode == "off":
+                        raise ValueError("review.tier2_mode is off")
                     commit = parent.evidence.commit_sha if parent.evidence is not None else ""
                     checkout = parent.active_checkout_path or parent.workspace_dir
                     source = " | ".join(part for part in (
@@ -836,7 +840,7 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                         lane=parent.lane,
                         status=CardStatus.RUNNING,
                         parent_id=parent.id,
-                        preset="deep",
+                        preset=review.tier2_preset,
                         inject_prompt="prompts/review.md",
                         isolation="ovnfs_ephemeral",
                         origin="user_direct",
