@@ -88,11 +88,13 @@ class SubprocessBackend(SessionBackend):
 
     name = "headless"
 
-    def __init__(self, adapter: HarnessAdapter, settings: RuntimeSettings) -> None:
+    def __init__(self, adapter: HarnessAdapter, settings: RuntimeSettings, *, review: bool = False) -> None:
         self._adapter = adapter
         self._settings = settings
+        self._review = review
         self._lock = threading.Lock()
-        self._procs: dict[str, subprocess.Popen[str]] = {}
+        # Parallel review lenses give one card several live processes.
+        self._procs: dict[str, set[subprocess.Popen[str]]] = {}
 
     def can_start(self) -> bool:
         return True
@@ -108,24 +110,33 @@ class SubprocessBackend(SessionBackend):
         cancel: threading.Event,
         on_pid: Callable[[int], None],
     ) -> WorkerRunResult:
+        spawned: list[subprocess.Popen[str]] = []
+
         def _on_spawn(proc: subprocess.Popen[str]) -> None:
+            spawned.append(proc)
             with self._lock:
-                self._procs[card.id] = proc
+                self._procs.setdefault(card.id, set()).add(proc)
             # A stop that arrived before the process existed found nothing to kill.
             if cancel.is_set():
                 self._terminate(proc)
             on_pid(proc.pid)
 
         try:
+            if self._review:
+                return self._adapter.run_review(card, cwd=cwd, prompt=prompt, on_spawn=_on_spawn)
             return self._adapter.run_card(card, cwd=cwd, prompt=prompt, resume=resume, on_spawn=_on_spawn)
         finally:
             with self._lock:
-                self._procs.pop(card.id, None)
+                live = self._procs.get(card.id)
+                if live is not None:
+                    live.difference_update(spawned)
+                    if not live:
+                        del self._procs[card.id]
 
     def stop(self, card_id: str) -> bool:
         with self._lock:
-            proc = self._procs.get(card_id)
-        return proc is not None and self._terminate(proc)
+            procs = list(self._procs.get(card_id, ()))
+        return any([self._terminate(proc) for proc in procs])
 
     def _terminate(self, proc: subprocess.Popen[str]) -> bool:
         """Stop a worker process group (SIGTERM, then SIGKILL after the grace window)."""

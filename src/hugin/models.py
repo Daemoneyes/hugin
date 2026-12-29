@@ -320,6 +320,8 @@ class Card:
     depends_on_ids: list[str] = field(default_factory=list)
     decisions: list[DecisionItem] = field(default_factory=list)
     decision_ack_required: bool = False
+    # Automatic fix turns the review gate has spent since the last human input.
+    review_round: int = 0
 
     @property
     def project(self) -> str:
@@ -364,6 +366,7 @@ class Card:
             "depends_on_ids": list(self.depends_on_ids),
             "decisions": [d.to_dict() for d in self.decisions],
             "decision_ack_required": self.decision_ack_required,
+            "review_round": self.review_round,
             "dimmed": self.dimmed,
             "preset": self.preset,
             "recommended_preset": self.recommended_preset,

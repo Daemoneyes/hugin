@@ -34,3 +34,21 @@ preset_escalation = ["cheap", "standard", "deep"]
 summary_preview_chars = 240
 stderr_tail_lines = 40
 human_notes_context_limit = 5
+
+# Post-turn review gate for cards that change code (not ephemeral research). Disabled by default: nothing
+# runs automatically until check_cmd or tier1_skill is set, or tier2_mode is "auto".
+# Keep this table last: TOML assigns every following key to it.
+[review]
+# Shell command run in the card's checkout after a worker turn (env HUGIN_CARD_ID); non-zero fails the gate
+check_cmd = ""
+# Prompt file summarizing the change on the card timeline, run on the weakest preset; "" disables it
+tier1_skill = ""
+# "off": no reviewer at all. "on_demand": only the Dashboard's Deep Review. "auto": review every turn.
+tier2_mode = "on_demand"
+tier2_preset = "deep"
+# Extra read-only review prompts run in parallel with prompts/review.md, e.g. ["prompts/lens-db.md"]
+tier2_lenses = []
+# Automatic fix turns before a failing card is handed to the human
+rounds = 2
+# Severities that fail the gate: critical, high, medium, low
+must_fix = ["critical", "high"]

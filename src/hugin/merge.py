@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
 import threading
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -16,6 +18,51 @@ BRIEF_SUMMARY_CHARS = 200
 BRIEF_STDERR_CHARS = 600
 BRIEF_DECISIONS_LIMIT = 5
 BRIEF_DECISION_CHARS = 120
+GIT_HEAD_TIMEOUT_SECONDS = 5.0
+_COMMIT_SHA = re.compile(r"[0-9a-fA-F]{7,64}")
+
+
+def _git_head(repo: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        text=True,
+        capture_output=True,
+        timeout=GIT_HEAD_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _enclosing_repo(checkout: Path, rel: str) -> Path | None:
+    path = checkout / rel
+    for candidate in (path, *path.parents):
+        if candidate == checkout:
+            return None
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def reviewed_head_drift(checkout: Path, commit_sha: str, changed_paths: Callable[[], list[str]]) -> str:
+    """Why the checkout no longer matches the reviewed commit; "" if it does or nothing is comparable.
+
+    A checkout of a plain folder is compared through the git repositories holding its changes: the
+    reviewed commit must still be the HEAD of one of them.
+    """
+    if not _COMMIT_SHA.fullmatch(commit_sha):
+        return ""
+    if (checkout / ".git").exists():
+        repos = [checkout]
+    else:
+        repos = sorted({repo for rel in changed_paths() if (repo := _enclosing_repo(checkout, rel))})
+    heads = {repo: _git_head(repo) for repo in repos}
+    if not heads or any(head.startswith(commit_sha.lower()) for head in heads.values()):
+        return ""
+    found = ", ".join(f"{repo.relative_to(checkout)}@{head[:len(commit_sha)]}" for repo, head in heads.items())
+    return (
+        f"HEAD moved since evidence was recorded (reviewed {commit_sha}, now {found}); "
+        "send the card back to re-verify, or finish it without merging"
+    )
 
 
 def _format_card_decisions(card: Card) -> str:
