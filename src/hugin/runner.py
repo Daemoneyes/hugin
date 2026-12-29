@@ -27,6 +27,7 @@ from hugin.models import (
     MergeConflict,
     TrustLevel,
 )
+from hugin.notifications import notify_human
 from hugin.sessions import SessionBackend, default_backends, shell_command
 from hugin.store import BoardStore
 from hugin.workspaces import OvnfsManager, WorkspaceManager
@@ -75,6 +76,9 @@ class WorkerRunner:
     def _notify(self, toast: str | None) -> None:
         if self.on_update is not None:
             self.on_update(toast)
+
+    def _notify_human(self, card: Card) -> None:
+        notify_human(self.settings.notify_cmd, card)
 
     def _card_base_dir(self, card: Card) -> Path:
         if card.workspace_dir.strip():
@@ -294,7 +298,9 @@ class WorkerRunner:
         preset = current.preset
         if attempt > 1:
             preset = next_preset(preset, self.settings.preset_escalation)
-        if self.store.begin_resolution(card.id, attempt=attempt, preset=preset) is not None:
+        resolution = self.store.begin_resolution(card.id, attempt=attempt, preset=preset)
+        if resolution is not None:
+            self._notify_human(resolution)
             self._notify(f"{card.id} resolving a merge conflict (attempt {attempt})")
             self.dispatch(card.id, resume=True)
 
@@ -357,7 +363,8 @@ class WorkerRunner:
                 current = self.store.get_card(card.id)
                 if current is None or current.status != CardStatus.RUNNING:
                     continue
-                self.store.block_card(card.id, reason=reason)
+                blocked = self.store.block_card(card.id, reason=reason)
+                self._notify_human(blocked)
                 self._cancel_run_locked(card.id, reason="timed_out")
             stopped = self._end_sessions(card.id)
             if stopped:
@@ -589,6 +596,7 @@ class WorkerRunner:
                         outcome, toast = "awaiting_decision", f"{card_id} needs your decision"
                     else:
                         outcome, toast = "needs_review", f"{card_id} ready for review"
+                    self._notify_human(reviewed)
                 else:
                     self.store.record_attempt_failure(
                         card_id,
@@ -598,6 +606,9 @@ class WorkerRunner:
                         output_path=out_path,
                         mark_failed=True,
                     )
+                    failed = self.store.get_card(card_id)
+                    if failed is not None:
+                        self._notify_human(failed)
                     outcome, toast = "failed", f"{card_id} failed (exit={res.exit_code}); ready for Respawn"
                 self.store.finish_worker_run(
                     attempt_id,
@@ -617,6 +628,9 @@ class WorkerRunner:
                         follow_up = failed
                     else:
                         self.store.record_attempt_failure(card_id, exit_code=1, stderr_tail=str(exc), mark_failed=True)
+                        failed = self.store.get_card(card_id)
+                        if failed is not None:
+                            self._notify_human(failed)
                 if attempt_id is not None:
                     self.store.finish_worker_run(attempt_id, exit_code=1, outcome="stopped" if held else "error")
             if not held:
@@ -649,12 +663,15 @@ class WorkerRunner:
 
     def reject_card(self, card_id: str, *, comment: str = "") -> Card:
         card = self._stop_after(card_id, lambda: self.store.reject_card(card_id, comment=comment))
+        self._notify_human(card)
         self.cleanup_ephemeral_if_needed(card)
         return card
 
     def block_card(self, card_id: str, *, reason: str) -> Card:
         """Move card into Blocked with reason and stop its headless worker."""
-        return self._stop_after(card_id, lambda: self.store.block_card(card_id, reason=reason))
+        card = self._stop_after(card_id, lambda: self.store.block_card(card_id, reason=reason))
+        self._notify_human(card)
+        return card
 
     def unblock_card(self, card_id: str, *, note: str) -> Card:
         """Unblock a Blocked card with human input and resume its omp session."""
@@ -685,6 +702,7 @@ class WorkerRunner:
             unheld = card.status in (*WORKER_STATUSES, CardStatus.MERGING)
             if unreasoned or (unheld and not joined):
                 card = self.store.block_card(card_id, reason=TAKEOVER_BLOCK_REASON)
+                self._notify_human(card)
             if not joined:
                 self._cancel_run_locked(card_id)
         if not joined:

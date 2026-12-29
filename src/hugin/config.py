@@ -28,6 +28,7 @@ class RuntimeSettings:
     session_poll_seconds: float = 1.0
     tern_unreachable_grace_seconds: float = 30.0
     worker_timeout_seconds: float = 3600.0
+    notify_cmd: str = ""
     preset_escalation: list[str] = field(default_factory=lambda: ["cheap", "standard", "deep"])
 
     def __post_init__(self) -> None:
@@ -130,6 +131,7 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
         worker_timeout_seconds=float(
             raw.get("worker_timeout_seconds", defaults.worker_timeout_seconds)
         ),
+        notify_cmd=str(raw.get("notify_cmd", defaults.notify_cmd)),
         preset_escalation=[str(x) for x in raw.get("preset_escalation", defaults.preset_escalation)],
     )
 
