@@ -154,6 +154,17 @@ DASHBOARD_HTML = r"""<!doctype html>
   .result-summary{font-weight:600;margin-top:6px}
   .gates{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin-top:6px;font-size:11px;color:var(--muted)}
   .gates code{font-family:var(--mono);color:var(--fg);overflow-wrap:anywhere}
+  .decisions-box{display:flex;flex-direction:column;gap:6px;margin:8px 0}
+  .decision-card{background:var(--surface-2);border:1px solid var(--border);border-radius:7px;padding:8px 10px}
+  .decision-card.needs-ack{background:var(--p1-bg);border-left:3px solid var(--p1)}
+  .decision-card-head{display:flex;align-items:center;gap:7px;margin-bottom:6px}
+  .decision-card-head code{font-family:var(--mono);font-size:11px;color:var(--fg)}
+  .decision-card-head .decision-category{background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:11px;color:var(--muted)}
+  .decision-card-head .decision-ack{margin-left:auto}
+  .decision-card-rows{display:grid;grid-template-columns:90px minmax(0,1fr);gap:4px 10px;font-size:12px}
+  .decision-card-label{color:var(--muted);font-weight:700}
+  .decision-card-value{color:var(--fg);white-space:pre-wrap;overflow-wrap:anywhere}
+  @media(max-width:600px){.decision-card-rows{grid-template-columns:78px minmax(0,1fr)}}
   .diff-stat{font-family:var(--mono);font-size:11px;color:var(--muted);white-space:pre-wrap;overflow:auto;max-height:96px;margin:6px 0 0}
   .report-pre,.md{background:var(--bg);border:1px solid var(--border);border-radius:6px;margin:8px 0 0;overflow-wrap:anywhere}
   .report-pre{padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap}
@@ -385,13 +396,11 @@ function renderQueue(){
 function decisionsTable(c, res){
   const list=(res&&res.decisions)||c.decisions||[];
   if(!list.length)return '';
-  const td='padding:6px 8px;vertical-align:top;border-bottom:1px solid var(--border)';
-  const nw=td+';white-space:nowrap';
-  const rows=list.map((d,i)=>{
+  const cards=list.map((d,i)=>{
     const ack=!!d.needs_human_ack;
-    return `<tr style="${ack?'background:var(--p1-bg)':''}"><td style="${nw}"><code>D${i+1}</code></td><td style="${nw}">${esc(d.category)}</td><td style="${td}">${esc(d.choice)}</td><td style="${td}">${esc(d.alternatives)}</td><td style="${td}">${esc(d.reason)}</td><td style="${td}">${esc(d.risk)}</td><td style="${nw}"><span class="pill ${ack?'pill-p1':'pill-ok'}" style="white-space:nowrap">${ack?'ack req':'ok'}</span></td></tr>`;
+    return `<div class="decision-card${ack?' needs-ack':''}"><div class="decision-card-head"><code>D${i+1}</code><span class="decision-category">${esc(d.category)}</span><span class="pill ${ack?'pill-p1':'pill-ok'} decision-ack">${ack?'ack req':'ok'}</span></div><div class="decision-card-rows"><span class="decision-card-label">Choice</span><span class="decision-card-value">${esc(d.choice)}</span><span class="decision-card-label">Alternatives</span><span class="decision-card-value">${esc(d.alternatives)}</span><span class="decision-card-label">Reason</span><span class="decision-card-value">${esc(d.reason)}</span><span class="decision-card-label">Risk</span><span class="decision-card-value">${esc(d.risk)}</span></div></div>`;
   }).join('');
-  return `<div class="decisions-box" style="margin:8px 0"><div class="q-meta" style="font-weight:700;margin-bottom:4px">Decisions &amp; Tradeoffs (${list.length})</div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:11px;text-align:left"><thead><tr><th style="${nw}">ID</th><th style="${nw}">Category</th><th style="${td}">Choice</th><th style="${td}">Alternatives</th><th style="${td}">Reason</th><th style="${td}">Risk</th><th style="${nw}">Ack</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  return `<div class="decisions-box"><div class="q-meta" style="font-weight:700">Decisions &amp; Tradeoffs (${list.length})</div>${cards}</div>`;
 }
 function resultCard(c){
   const res=c.result;if(!res)return '';
