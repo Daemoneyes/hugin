@@ -23,6 +23,10 @@ tern_unreachable_grace_seconds = 30.0
 # Maximum wall-clock seconds per worker run; 0 disables the circuit breaker
 worker_timeout_seconds = 3600.0
 
+# Optional command executed once for each card/status notification: needs_review, blocked, failed,
+# or resolving_conflict. It runs non-blockingly with HUGIN_CARD_ID, HUGIN_CARD_TITLE, and HUGIN_CARD_STATUS.
+notify_cmd = ""
+
 # Weakest to strongest. A failed merge-conflict resolution is retried once on the next preset.
 preset_escalation = ["cheap", "standard", "deep"]
 

@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from hugin.adapters import build_attempt_handoff
 from hugin.config import RuntimeSettings, load_presets, load_settings
 from hugin.models import MERGE_RESOLVE_ATTEMPTS, Card, CardStatus, Priority, TrustLevel
+from hugin.notifications import notify_human
 from hugin.report import render_markdown, result_view
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore
@@ -758,7 +759,8 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                 if self.server.runner is not None:
                     self.server.runner.reject_card(cid, comment=str(body.get("comment", "")))
                 else:
-                    store.reject_card(cid, comment=str(body.get("comment", "")))
+                    rejected = store.reject_card(cid, comment=str(body.get("comment", "")))
+                    notify_human(self.server.settings.notify_cmd, rejected)
                 self.server.broadcast("state", {"toast": f"{cid} rejected"})
             elif path == "/api/comment":
                 cid = str(body["card_id"])
@@ -797,7 +799,8 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                     if self.server.runner is not None:
                         self.server.runner.block_card(cid, reason=reason)
                     else:
-                        store.block_card(cid, reason=reason)
+                        blocked = store.block_card(cid, reason=reason)
+                        notify_human(self.server.settings.notify_cmd, blocked)
                     self.server.broadcast("state", {"toast": f"{cid} Blocked (omp stopped)"})
                 elif kind == "unblock":
                     note = str(body.get("note", "Continue"))
