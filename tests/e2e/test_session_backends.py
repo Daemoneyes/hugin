@@ -16,8 +16,29 @@ from hugin.config import RuntimeSettings, load_presets
 from hugin.models import Card, CardStatus
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
-from hugin.sessions import SessionBackend, _inspect, _reset_tern_inspect_cache
+from hugin.sessions import SessionBackend, TernSessionBackend, _inspect, _reset_tern_inspect_cache
 from hugin.store import BoardStore, SimulatedClock
+
+
+def test_child_card_with_live_parent_uses_tern_tab(tmp_path: Path, doubles: Any) -> None:
+    settings = RuntimeSettings(session_poll_seconds=0.02, graceful_stop_seconds=2.0)
+    backend = TernSessionBackend(OmpAdapter(live=True, settings=settings), settings)
+    backend._new_session("HUG-1", cwd=str(tmp_path), argv=["echo", "parent"])
+
+    backend._new_session("HUG-2", cwd=str(tmp_path), argv=["echo", "child"], parent_id="HUG-1")
+
+    tab_calls = [call for call in doubles.tern.calls() if call[:2] == ["new", "tab"]]
+    assert tab_calls == [["new", "tab", "hugin-hug-1", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]]
+
+
+def test_child_card_without_live_parent_falls_back_to_session(tmp_path: Path, doubles: Any) -> None:
+    settings = RuntimeSettings(session_poll_seconds=0.02, graceful_stop_seconds=2.0)
+    backend = TernSessionBackend(OmpAdapter(live=True, settings=settings), settings)
+
+    backend._new_session("HUG-2", cwd=str(tmp_path), argv=["echo", "child"], parent_id="HUG-1")
+
+    session_calls = [call for call in doubles.tern.calls() if call[:2] == ["new", "session"]]
+    assert session_calls == [["new", "session", "hugin-hug-2", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]]
 
 
 class RecordingSessionBackend(SessionBackend):

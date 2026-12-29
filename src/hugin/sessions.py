@@ -263,10 +263,33 @@ class TernSessionBackend(SessionBackend):
                 return self._failed(cwd, 1, "stopped before the session started")
             # A session left from an earlier attempt still owns the card's session name.
             self._close(card.id)
-            block_id = self._new_session(card.id, cwd=cwd, argv=argv)
+            block_id = self._new_session(card.id, cwd=cwd, argv=argv, parent_id=card.parent_id)
         return self._await_turn(card.id, block_id, cwd=cwd, report_path=report_path, cancel=cancel)
 
-    def _new_session(self, card_id: str, *, cwd: str, argv: list[str]) -> int:
+    def _live_parent_session(self, parent_id: str) -> str | None:
+        blocks = _list_blocks()
+        if blocks is None:
+            return None
+        parent_name = _session_name(parent_id)
+        if any(block.session == parent_name and block.exit_status is None for block in blocks):
+            return parent_name
+        return None
+
+    def _new_session(self, card_id: str, *, cwd: str, argv: list[str], parent_id: str | None = None) -> int:
+        if parent_id is not None:
+            parent_session = self._live_parent_session(parent_id)
+            if parent_session is not None:
+                proc = _tern(
+                    "new", "tab", parent_session,
+                    "--cwd", cwd, "--keep-open", "--json", "--", *argv,
+                )
+                if proc is not None and proc.returncode == 0:
+                    block_id = int(json.loads(proc.stdout)["block"])
+                    _invalidate_tern_inspect_cache()
+                    with self._lock:
+                        self._blocks[card_id] = block_id
+                    return block_id
+
         proc = _tern("new", "session", _session_name(card_id), "--cwd", cwd, "--keep-open", "--json", "--", *argv)
         if proc is None or proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip() if proc is not None else "tern CLI unavailable"

@@ -103,12 +103,21 @@ shown = {{n: b for n, b in state["sessions"].items() if b["window"] == window}}
 
 
 def owner(block_id):
-    return next((n for n, b in shown.items() if str(b["id"]) == block_id), None)
+    for name, b in shown.items():
+        if str(b["id"]) == block_id:
+            return name
+        if any(str(tab["id"]) == block_id for tab in b.get("tab_blocks", [])):
+            return name
+    return None
 
 
 if args[0] == "inspect":
-    sessions = [{{"name": n, "tabs": [{{"blocks": [b]}}], "parked": []}} for n, b in shown.items()]
-    panes = [{{"pane": b["id"], "exited": b["exited"]}} for b in state["sessions"].values()]
+    sessions = []
+    panes = []
+    for n, b in shown.items():
+        sessions.append({{"name": n, "tabs": [{{"blocks": [b] + b.get("tab_blocks", [])}}], "parked": []}})
+    for b in state["sessions"].values():
+        panes.extend({{"pane": tab["id"], "exited": tab["exited"]}} for tab in [b] + b.get("tab_blocks", []))
     clients = [{{"window": w}} for w in sorted({{b["window"] for b in state["sessions"].values()}} | {{""}})]
     print(json.dumps({{"sessions": sessions, "panes": panes, "clients": clients}}))
 elif args[:2] == ["new", "session"]:
@@ -123,16 +132,38 @@ elif args[:2] == ["new", "session"]:
         "exited": None,
         "argv": args[split + 1:],
         "options": args[3:split],
+        "tab_blocks": [],
     }}
+    save()
+    print(json.dumps({{"block": state["next_id"]}}))
+elif args[:2] == ["new", "tab"]:
+    name = args[2]
+    if name not in shown:
+        sys.exit("tern new tab: no session is called " + name)
+    split = args.index("--")
+    state["next_id"] += 1
+    block = {{
+        "id": state["next_id"],
+        "window": window,
+        "exited": None,
+        "argv": args[split + 1:],
+        "options": args[3:split],
+    }}
+    state["sessions"][name]["tab_blocks"].append(block)
     save()
     print(json.dumps({{"block": state["next_id"]}}))
 elif args[0] == "focus":
     if owner(args[1]) is None:
         sys.exit("tern focus: no block is called " + args[1])
 elif args[0] == "close":
-    if owner(args[1]) is None:
+    name = owner(args[1])
+    if name is None:
         sys.exit("tern close: no block is called " + args[1])
-    del state["sessions"][owner(args[1])]
+    session = state["sessions"][name]
+    if str(session["id"]) == args[1]:
+        del state["sessions"][name]
+    else:
+        session["tab_blocks"] = [b for b in session.get("tab_blocks", []) if str(b["id"]) != args[1]]
     save()
 elif args[:2] == ["kill", "session"]:
     if args[2] not in shown:

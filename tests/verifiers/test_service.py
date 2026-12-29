@@ -27,6 +27,12 @@ def test_dashboard_is_english() -> None:
     assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_ISOLATIONS)
 
 
+def test_done_status_pill_uses_green_pill() -> None:
+    from hugin.server import DASHBOARD_HTML
+
+    assert "if(c.status==='done')return '<span class=\"pill pill-ok\">done</span>';" in DASHBOARD_HTML
+
+
 def test_dashboard_live_refresh_priority_badges_and_no_new_task_ui() -> None:
     from hugin.server import DASHBOARD_HTML
 
@@ -36,6 +42,15 @@ def test_dashboard_live_refresh_priority_badges_and_no_new_task_ui() -> None:
     assert "+ New Task" not in DASHBOARD_HTML
     assert "toggleNewForm" not in DASHBOARD_HTML
     assert "newCardForm" not in DASHBOARD_HTML
+
+
+def test_focus_renders_subcards_and_parent_link() -> None:
+    from hugin.server import DASHBOARD_HTML
+
+    assert "STATE.cards.filter(ch=>ch.parent_id===c.id)" in DASHBOARD_HTML
+    assert "SELECTED_ID='${esc(ch.id)}';renderAll()" in DASHBOARD_HTML
+    assert "Parent: ${esc(c.parent_id)}" in DASHBOARD_HTML
+    assert "Sub-cards (${children.length})" in DASHBOARD_HTML
 
 
 def test_install_omp_integration_exposes_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
