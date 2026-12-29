@@ -38,6 +38,7 @@ DASHBOARD_CSP = (
 DEFAULT_PROMPTS = [
     ("prompts/rca.md", "prompts/rca.md (RCA · Full workspace + AWS/k8s/Humio/OpsRamp)"),
     ("prompts/implement.md", "prompts/implement.md (Implementation / Fix)"),
+    ("prompts/orchestrate.md", "prompts/orchestrate.md (Lead Orchestrator · 1-level decomposition + fan-in)"),
     ("prompts/draft.md", "prompts/draft.md (Fast Draft / Spike)"),
     ("prompts/review.md", "prompts/review.md (Defensive Review / Risk Audit)"),
     ("prompts/research.md", "prompts/research.md (Technical Research / Options Comparison)"),
@@ -351,15 +352,19 @@ function mergeBanner(c){
   return `<div class="card-box merge-banner ${c.status}">${statusPill(c)}<div style="margin-top:4px">${text}</div>${files?`<ul>${files}</ul>`:''}</div>`;
 }
 function doneButtons(c){
-  const id=esc(c.id),skipsMerge=canMerge(c)||MERGE_PHASES[c.status];
+  const id=esc(c.id),skipsMerge=canMerge(c)||MERGE_PHASES[c.status],ack=!!c.decision_ack_required;
   if(c.status==='done')return '<span class="pill pill-ok">Done · read-only</span>';
-  const merge=canMerge(c)?`<button class="btn btn-ok" onclick="doAction('merge_done','${id}')">✓ Merge &amp; Done</button>`:'';
-  return merge+(skipsMerge?`<button class="btn" title="Mark Done and leave the checkout unmerged" onclick="doAction('force_done','${id}')">Done without merging</button>`:`<button class="btn btn-ok" onclick="doAction('force_done','${id}')">✓ Done</button>`);
+  const mergeLabel=ack?'✓ Ack &amp; Merge':'✓ Merge &amp; Done';
+  const doneLabel=ack?'✓ Ack &amp; Done':'✓ Done';
+  const merge=canMerge(c)?`<button class="btn btn-ok" onclick="doAction('merge_done','${id}')">${mergeLabel}</button>`:'';
+  return merge+(skipsMerge?`<button class="btn" title="Mark Done and leave the checkout unmerged" onclick="doAction('force_done','${id}')">Done without merging</button>`:`<button class="btn btn-ok" onclick="doAction('force_done','${id}')">${doneLabel}</button>`);
 }
 function renderQueueGroup(title, items){
   if(!items.length)return '';
   return `<div class="q-group-title"><span>${esc(title)}</span><span>${items.length}</span></div>`+items.map(c=>{
-    const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('${canMerge(c)?'merge_done':'force_done'}','${esc(c.id)}')">✓ ${canMerge(c)?'Merge &amp; Done':'Done'}</button>`:'';
+    const ack=!!c.decision_ack_required;
+    const quickLabel=canMerge(c)?(ack?'Ack &amp; Merge':'Merge &amp; Done'):(ack?'Ack &amp; Done':'Done');
+    const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('${canMerge(c)?'merge_done':'force_done'}','${esc(c.id)}')">✓ ${quickLabel}</button>`:'';
     const blkHint=c.status==='blocked'&&blockedWhy(c)?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(blockedWhy(c))}</div>`:'';
     const root=`<div class="q-item kind-${esc(c.kind||'CHORE')} ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${MERGE_PHASES[c.status]?c.status:''} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(c.preset)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta">${statusPill(c)}${overlapBadge(c)}${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
     const children=STATE.cards.filter(ch=>ch.parent_id===c.id).map(ch=>`<div class="q-item q-subcard ${SELECTED_ID===ch.id?'selected':''}" style="margin-left:16px" onclick="SELECTED_ID='${esc(ch.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${statusPill(ch)}${priorityBadge(ch.priority)}<span class="q-id">${esc(ch.id)}</span></div></div><div class="q-title">${esc(ch.title)}</div></div>`).join('');
@@ -376,13 +381,24 @@ function renderQueue(){
   const done=roots.filter(c=>c.status==='done');
   el.innerHTML=renderQueueGroup('Needs Review',review)+renderQueueGroup('Merge Queue',merging)+renderQueueGroup('Running / Failed',active)+renderQueueGroup('Blocked (OMP paused)',blocked)+renderQueueGroup('Done',done);
 }
+function decisionsTable(c, res){
+  const list=(res&&res.decisions)||c.decisions||[];
+  if(!list.length)return '';
+  const rows=list.map((d,i)=>{
+    const ack=!!d.needs_human_ack;
+    return `<tr style="${ack?'background:var(--p1-bg)':''}"><td><code>D${i+1}</code></td><td>${esc(d.category)}</td><td>${esc(d.choice)}</td><td>${esc(d.alternatives)}</td><td>${esc(d.reason)}</td><td>${esc(d.risk)}</td><td>${ack?'<span class="pill pill-p1">ack req</span>':'<span class="pill pill-ok">ok</span>'}</td></tr>`;
+  }).join('');
+  return `<div class="decisions-box" style="margin:8px 0"><div class="q-meta" style="font-weight:700;margin-bottom:4px">Decisions &amp; Tradeoffs (${list.length})</div><table style="width:100%;border-collapse:collapse;font-size:11px"><thead><tr><th>ID</th><th>Category</th><th>Choice</th><th>Alternatives</th><th>Reason</th><th>Risk</th><th>Ack</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
 function resultCard(c){
   const res=c.result;if(!res)return '';
   const id=esc(c.id),ui=reportUi(c.id),open=ui.open&&!!c.last_output_path;
   const failed=res.failed||(res.exit_code!==null&&res.exit_code!==0);
   const badge=res.exit_code===null?(failed?'failed':''):`exit ${res.exit_code}`;
+  const ackBadge=(res.decision_ack_required||c.decision_ack_required)?'<span class="pill pill-p1">ack required</span>':'';
   const gates=[
     badge?`<span class="pill ${failed?'pill-p0':'pill-ok'}">${esc(badge)}</span>`:'',
+    ackBadge,
     res.commit_sha?`<span>commit <code>${esc(res.commit_sha)}</code></span>`:'',
     res.test_cmd?`<span>test <code>${esc(res.test_cmd)}</code></span>`:''
   ].join('');
@@ -396,7 +412,7 @@ function resultCard(c){
     }else body=`<div class="q-meta">${ui.key===key?'The report could not be loaded.':'Loading report…'}</div>`;
   }
   if(c.last_output_path)buttons+=`<button class="btn" aria-expanded="${open}" title="${esc(c.last_output_path)}" onclick="toggleReport('${id}')">${open?'Hide full report ▾':'Show full report ▸'}</button>`;
-  return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
+  return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${decisionsTable(c,res)}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
 }
 function kindPill(c){const k=esc(c.kind||'CHORE');return `<span class="pill kind-pill kind-${k}">${k}</span>`}
 let ACTIVE_VIEW='focus';
@@ -433,9 +449,12 @@ function renderDetail(){
   const actionRow=c.status==='done'?doneButtons(c):`${doneButtons(c)}${deepReview}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button>${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
   const blockedClass=c.status==='blocked'?'blocked-card':'';
   const parentChip=c.parent_id?`<button class="pill pill-muted" title="Select parent card" onclick="SELECTED_ID='${esc(c.parent_id)}';renderAll()">Parent: ${esc(c.parent_id)}</button>`:'';
+  const originChip=c.origin==='agent_derived'?`<span class="pill pill-p1">agent_derived · ${esc(c.trust)}</span>`:'';
+  const depIds=Array.isArray(c.depends_on_ids)&&c.depends_on_ids.length?c.depends_on_ids:(c.depends_on?[c.depends_on]:[]);
+  const depChips=depIds.map(did=>{const d=STATE.cards.find(x=>x.id===did);const st=d?d.status:'archived';const cls=st==='done'||st==='archived'?'pill-ok':'pill-p1';return `<button class="pill ${cls}" title="Dependency ${esc(did)} (${esc(st)})" onclick="if(${d?'true':'false'}){SELECTED_ID='${esc(did)}';renderAll()}">dep: ${esc(did)} (${esc(st)})</button>`;}).join('');
   const children=STATE.cards.filter(ch=>ch.parent_id===c.id);
-  const subCards=children.length?`<div class="card-box"><div class="q-group-title"><span>Sub-cards (${children.length})</span></div>${children.map(ch=>`<div class="q-item q-subcard ${SELECTED_ID===ch.id?'selected':''}" style="margin:4px 0" onclick="SELECTED_ID='${esc(ch.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${statusPill(ch)}<span class="q-id">${esc(ch.id)}</span></div></div><div class="q-title">${esc(ch.title)}</div></div>`).join('')}</div>`:'';
-  const markup=`<div class="detail-head active-card ${blockedClass}"><div class="detail-meta">${priorityBadge(c.priority)}${kindPill(c)}<span class="q-id">${esc(c.id)}</span>${parentChip}${compactTime(c)}${lifecycle(c)}</div><div class="detail-title">${esc(c.title)}</div><div class="detail-body">${brief}</div><div class="detail-actions">${actionRow}</div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${subCards}${resultCard(c)}<div class="detail-body"><div class="timeline"><div class="q-group-title"><span>Activity</span></div>${tl}</div>${replyBar}</div>`;
+  const subCards=children.length?`<div class="card-box"><div class="q-group-title"><span>Sub-cards (${children.length})</span></div>${children.map(ch=>{const meta=[ch.isolation==='ovnfs_ephemeral'?'ephemeral':'mergeable',ch.origin==='agent_derived'?'agent_derived':'',ch.decision_ack_required?'ack req':''].filter(Boolean).join(' · ');return `<div class="q-item q-subcard ${SELECTED_ID===ch.id?'selected':''}" style="margin:4px 0" onclick="SELECTED_ID='${esc(ch.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${statusPill(ch)}<span class="q-id">${esc(ch.id)}</span></div><span class="q-meta">${esc(meta)}</span></div><div class="q-title">${esc(ch.title)}</div></div>`;}).join('')}</div>`:'';
+  const markup=`<div class="detail-head active-card ${blockedClass}"><div class="detail-meta">${priorityBadge(c.priority)}${kindPill(c)}<span class="q-id">${esc(c.id)}</span>${parentChip}${originChip}${depChips}${compactTime(c)}${lifecycle(c)}</div><div class="detail-title">${esc(c.title)}</div><div class="detail-body">${brief}</div><div class="detail-actions">${actionRow}</div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${subCards}${resultCard(c)}<div class="detail-body"><div class="timeline"><div class="q-group-title"><span>Activity</span></div>${tl}</div>${replyBar}</div>`;
   // Live polling re-renders constantly: leaving unchanged markup alone keeps scroll and text selection.
   if(el.lastMarkup===markup)return;
   el.lastMarkup=markup;el.innerHTML=markup;

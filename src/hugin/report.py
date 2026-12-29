@@ -374,6 +374,7 @@ def _diff_footprint(diff_stat: str) -> dict[str, Any]:
 
 def result_view(card: Card) -> dict[str, Any] | None:
     """Structured outcome of the latest worker turn, or None when the card has none yet."""
+    decisions = [d.to_dict() for d in card.decisions]
     if card.status == CardStatus.FAILED:
         # Evidence belongs to an earlier turn, so a failed attempt never borrows its gates. A run lost
         # without an exit status keeps whatever code preceded it, hence zero is not reported.
@@ -383,11 +384,13 @@ def result_view(card: Card) -> dict[str, Any] | None:
             "commit_sha": "",
             "test_cmd": "",
             "summary": summary_line(card.last_stderr_tail),
+            "decisions": decisions,
+            "decision_ack_required": card.decision_ack_required,
             **_diff_footprint(card.last_diff_stat),
         }
     ev = card.evidence
     if ev is None:
-        if not card.last_output_path:
+        if not card.last_output_path and not decisions:
             return None
         return {
             "failed": False,
@@ -395,6 +398,8 @@ def result_view(card: Card) -> dict[str, Any] | None:
             "commit_sha": "",
             "test_cmd": "",
             "summary": "",
+            "decisions": decisions,
+            "decision_ack_required": card.decision_ack_required,
             **_diff_footprint(""),
         }
     return {
@@ -403,5 +408,7 @@ def result_view(card: Card) -> dict[str, Any] | None:
         "commit_sha": ev.commit_sha,
         "test_cmd": ev.test_cmd,
         "summary": summary_line(ev.summary),
+        "decisions": decisions,
+        "decision_ack_required": card.decision_ack_required,
         **_diff_footprint(ev.diff_stat),
     }

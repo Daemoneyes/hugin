@@ -63,3 +63,14 @@ Run at milestone acceptance, holding the coding model fixed and varying only the
 9. **English-Only Code Comments**: All source code comments and docstrings in `src/`, `tests/`, `adapters/`, `surfaces/`, and `integrations/` MUST be written in English (never Chinese). Declarative config and prompt files (`config/`, `~/.config/hugin/`) are exempt.
 10. **No Unexplained Magic Numbers**: Source code under `src/` MUST NOT hardcode unexplained magic numbers (timeouts, truncation limits, thresholds, retention windows, poll intervals, retry caps). Every operational number MUST live in declarative config (`config/defaults/hugin.toml` / `routes.toml`) or a clearly named constant with documented semantics — or have no artificial cap at all.
 11. **Personal OSS Hygiene**: This repository is published under a personal identity. NEVER commit company-internal names, cluster names, internal repo paths, or work email addresses anywhere in code, tests, docs, or git commits.
+
+---
+
+## 4. Contract-Change Sync Checklist (Required Before Closing a Milestone)
+
+Whenever a change alters MCP tool schemas, card state transitions, trust boundaries, completion/merge gates, or user-visible Dashboard workflows, update these artifacts **after** the implementation passes verification (never ahead of the code, so agents do not call unshipped schemas):
+
+1. **Orchestrator Skill**: `integrations/omp/hugin-orchestrator/SKILL.md` (keep tool args, guardrails, completion semantics, and playbook routing in lockstep with `src/hugin/mcp_server.py` and `src/hugin/store.py`).
+2. **Playbooks & Prompt Registry**: affected files under `config/defaults/prompts/` plus any new playbook entries in `src/hugin/models.py` (`_PLAYBOOK_KINDS`) and `src/hugin/server.py` (`DEFAULT_PROMPTS`).
+3. **Architecture & User Docs**: `DESIGN.md` (state machine, trust lattice, schema, UI invariants) and `README.md` (user-facing workflows, commands, setup).
+4. **Milestone Tracking**: `TODO.md` / `tests/features/*.feature` (reflect final shipped behavior; note any intentionally deferred items).

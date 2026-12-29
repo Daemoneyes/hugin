@@ -6,3 +6,7 @@
   - 无论公司仓还是个人仓，开始改动前在隔离区内先 `git checkout -b hugin/<CARD_ID>`，**严禁直接 commit/push 到 `main`**。
   - 验证通过后提交到该分支；若配置了远端且当前仓库允许建 PR，推送分支并打开/更新 PR。
   - 在结果摘要与 `card_submit_evidence` 中附上分支名、commit SHA 与 PR URL（如有）。
+- 调用 `card_submit_evidence` 时，必须通过 `decisions` 数组完整汇报本次隐思考决策（6 字段：`category` / `choice` / `alternatives` / `reason` / `risk` / `needs_human_ack`）：
+  - `category` 仅限：`reuse_vs_new`、`contract_change`、`behavior_boundary`、`scope_cut`、`assumption`。
+  - **防敷衍规则**：凡是新增了类/dataclass/helper/枚举/配置项，必须有一条 `reuse_vs_new` 说明为何不复用现有对象；凡是改了默认值/公共参数/状态机规则，必须有一条 `contract_change`（自动触发人工 ack）或 `behavior_boundary`。
+  - 若确实无重大取舍，也请明确写明遵循的既有符号。
