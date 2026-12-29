@@ -156,6 +156,7 @@ class WorkerRunner:
         if card is None:
             raise ValueError(f"card {card_id} not found")
         if card.status == CardStatus.DONE:
+            self._end_sessions(card_id)
             if card.active_checkout_path:
                 self.store.clear_active_workspace(card_id)
             return self.store.get_card(card_id) or card
@@ -175,6 +176,7 @@ class WorkerRunner:
             if card is None:
                 return
             if card.status == CardStatus.DONE:
+                self._end_sessions(card_id)
                 if card.active_checkout_path:
                     self.store.clear_active_workspace(card_id)
                 return
