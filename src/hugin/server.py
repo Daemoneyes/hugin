@@ -385,11 +385,13 @@ function renderQueue(){
 function decisionsTable(c, res){
   const list=(res&&res.decisions)||c.decisions||[];
   if(!list.length)return '';
+  const td='padding:6px 8px;vertical-align:top;border-bottom:1px solid var(--border)';
+  const nw=td+';white-space:nowrap';
   const rows=list.map((d,i)=>{
     const ack=!!d.needs_human_ack;
-    return `<tr style="${ack?'background:var(--p1-bg)':''}"><td><code>D${i+1}</code></td><td>${esc(d.category)}</td><td>${esc(d.choice)}</td><td>${esc(d.alternatives)}</td><td>${esc(d.reason)}</td><td>${esc(d.risk)}</td><td>${ack?'<span class="pill pill-p1">ack req</span>':'<span class="pill pill-ok">ok</span>'}</td></tr>`;
+    return `<tr style="${ack?'background:var(--p1-bg)':''}"><td style="${nw}"><code>D${i+1}</code></td><td style="${nw}">${esc(d.category)}</td><td style="${td}">${esc(d.choice)}</td><td style="${td}">${esc(d.alternatives)}</td><td style="${td}">${esc(d.reason)}</td><td style="${td}">${esc(d.risk)}</td><td style="${nw}"><span class="pill ${ack?'pill-p1':'pill-ok'}" style="white-space:nowrap">${ack?'ack req':'ok'}</span></td></tr>`;
   }).join('');
-  return `<div class="decisions-box" style="margin:8px 0"><div class="q-meta" style="font-weight:700;margin-bottom:4px">Decisions &amp; Tradeoffs (${list.length})</div><table style="width:100%;border-collapse:collapse;font-size:11px"><thead><tr><th>ID</th><th>Category</th><th>Choice</th><th>Alternatives</th><th>Reason</th><th>Risk</th><th>Ack</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="decisions-box" style="margin:8px 0"><div class="q-meta" style="font-weight:700;margin-bottom:4px">Decisions &amp; Tradeoffs (${list.length})</div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:11px;text-align:left"><thead><tr><th style="${nw}">ID</th><th style="${nw}">Category</th><th style="${td}">Choice</th><th style="${td}">Alternatives</th><th style="${td}">Reason</th><th style="${td}">Risk</th><th style="${nw}">Ack</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
 }
 function resultCard(c){
   const res=c.result;if(!res)return '';
