@@ -5,15 +5,18 @@ from __future__ import annotations
 import json
 import threading
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from hugin.adapters import OmpAdapter
+import pytest
+
+from hugin.adapters import OmpAdapter, WorkerRunResult
 from hugin.config import RuntimeSettings, load_presets
-from hugin.models import CardStatus
+from hugin.models import Card, CardStatus
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
-from hugin.sessions import TernSessionBackend, _inspect, _reset_tern_inspect_cache
+from hugin.sessions import SessionBackend, TernSessionBackend, _inspect, _reset_tern_inspect_cache
 from hugin.store import BoardStore, SimulatedClock
 
 
@@ -36,6 +39,33 @@ def test_child_card_without_live_parent_falls_back_to_session(tmp_path: Path, do
 
     session_calls = [call for call in doubles.tern.calls() if call[:2] == ["new", "session"]]
     assert session_calls == [["new", "session", "hugin-hug-2", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]]
+
+
+class RecordingSessionBackend(SessionBackend):
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.stopped: list[str] = []
+
+    def can_start(self) -> bool:
+        return True
+
+    def start(
+        self,
+        card: Card,
+        *,
+        cwd: str,
+        prompt: str,
+        resume: bool,
+        report_path: Path,
+        cancel: threading.Event,
+        on_pid: Callable[[int], None],
+    ) -> WorkerRunResult:
+        raise AssertionError("recording backend does not start worker turns")
+
+    def stop(self, card_id: str) -> bool:
+        self.stopped.append(card_id)
+        return True
 
 
 def test_tern_inspection_is_shared_and_cached_for_ten_seconds(doubles: Any) -> None:
@@ -100,3 +130,39 @@ def test_e2e_live_omp_card_runs_in_tern_and_dashboard_takeover_focuses_it(tmp_pa
         runner.stop_worker("HUG-500")
         server.shutdown()
         server.server_close()
+
+
+def test_merge_done_card_closes_session(tmp_path: Path) -> None:
+    store = BoardStore(tmp_path / "board.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-501", title="Already done", status=CardStatus.DONE)
+    store.set_active_workspace("HUG-501", checkout_path="/gone/ovnfs/checkout", provider="ovnfs")
+    backend = RecordingSessionBackend()
+    runner = WorkerRunner(
+        store=store,
+        adapter=OmpAdapter(live=False),
+        workspace_dir=tmp_path,
+        logs_dir=tmp_path / "logs",
+        backends=[backend],
+    )
+
+    runner.merge_card("HUG-501")
+
+    assert backend.stopped == ["HUG-501"]
+
+
+@pytest.mark.parametrize("initial_status", [CardStatus.NEEDS_REVIEW, CardStatus.DONE])
+def test_force_done_closes_session(tmp_path: Path, initial_status: CardStatus) -> None:
+    store = BoardStore(tmp_path / "board.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-502", title="Finish it", status=initial_status)
+    backend = RecordingSessionBackend()
+    runner = WorkerRunner(
+        store=store,
+        adapter=OmpAdapter(live=False),
+        workspace_dir=tmp_path,
+        logs_dir=tmp_path / "logs",
+        backends=[backend],
+    )
+
+    runner.complete_card("HUG-502")
+
+    assert backend.stopped == ["HUG-502"]
