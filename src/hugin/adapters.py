@@ -1,4 +1,4 @@
-"""Thin HarnessAdapter boundary (Mock, live/dry-run OMP, ACP) + Attempt Handoff Brief builder."""
+"""Thin HarnessAdapter boundary (Mock, live/dry-run OMP) + unified HandoffBrief builder."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hugin.config import PresetSpec, RuntimeSettings, load_presets, load_settings
-from hugin.models import CARD_ID_ENV, AttemptHandoff, Card, TrustLevel
+from hugin.models import CARD_ID_ENV, REVIEW_PLAYBOOK, Card, HandoffBrief, TrustLevel
 from hugin.report import summary_line
 from hugin.store import BoardStore
 
@@ -85,7 +85,7 @@ class WorkerRunResult:
 
 
 class HarnessAdapter(ABC):
-    """Thin harness-agnostic execution boundary (OMP, ACP, OpenCode, Mock)."""
+    """Thin harness-agnostic execution boundary (OMP, Mock, or future CLI adapters)."""
 
     name: str
 
@@ -108,17 +108,6 @@ class HarnessAdapter(ABC):
         on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
     ) -> WorkerRunResult:
         """Execute one headless turn for a card and return full output + objective exit evidence."""
-
-    def run_review(
-        self,
-        card: Card,
-        *,
-        cwd: str,
-        prompt: str,
-        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
-    ) -> WorkerRunResult:
-        """One headless read-only pass in a fresh session; harnesses that cannot enforce that refuse."""
-        raise NotImplementedError(f"the {self.name} harness has no read-only review mode")
 
 
 class InteractiveHarnessAdapter(HarnessAdapter):
@@ -148,6 +137,8 @@ class MockAdapter(HarnessAdapter):
 
     def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
         cmd = ["mock-harness", "--card", card.id, "--preset", card.preset, "--cwd", cwd]
+        if card.model_override:
+            cmd.extend(["--model", card.model_override])
         if resume:
             cmd.append("--resume")
         return cmd
@@ -177,16 +168,6 @@ class MockAdapter(HarnessAdapter):
             provider_error=classify_provider_error(f"{self._summary}\n{stderr}"),
         )
 
-    def run_review(
-        self,
-        card: Card,
-        *,
-        cwd: str,
-        prompt: str,
-        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
-    ) -> WorkerRunResult:
-        return self.run_card(card, cwd=cwd, prompt=prompt, on_spawn=on_spawn)
-
 
 def _git_head_sha(cwd: str) -> str:
     proc = subprocess.run(
@@ -208,6 +189,10 @@ def _git_diff_stat(cwd: str) -> str:
         check=False,
     )
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _is_readonly_review_card(card: Card, review_playbook: str = REVIEW_PLAYBOOK) -> bool:
+    return card.isolation == "ephemeral" and card.inject_prompt in (REVIEW_PLAYBOOK, review_playbook)
 
 
 class OmpAdapter(InteractiveHarnessAdapter):
@@ -238,8 +223,10 @@ class OmpAdapter(InteractiveHarnessAdapter):
         presets = load_presets(self._config_dir)
         return presets.get(preset_name)
 
-    def _model_flags(self, preset_name: str) -> list[str]:
-        spec = self._resolve_preset(preset_name)
+    def _model_flags(self, card: Card) -> list[str]:
+        if card.model_override:
+            return [f"--model={card.model_override}"]
+        spec = self._resolve_preset(card.preset)
         if spec is None:
             return []
         return [
@@ -254,23 +241,29 @@ class OmpAdapter(InteractiveHarnessAdapter):
 
     def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
         cmd = ["omp", "-p", "--wait-async", self._session_flag(card, resume)]
-        cmd.extend(self._model_flags(card.preset))
+        if _is_readonly_review_card(card, self._settings.review.playbook):
+            cmd.extend(["--no-tools", "--tools=read,grep,glob"])
+        cmd.extend(self._model_flags(card))
         cmd.extend(self._extra_args)
         cmd.append(prompt)
         return cmd
 
     def build_takeover_command(self, card: Card) -> list[str]:
-        return ["omp", f"--resume={card.session_id}", *self._model_flags(card.preset)]
+        return ["omp", f"--resume={card.session_id}", *self._model_flags(card)]
 
     def session_command(self, card: Card, *, prompt: str, resume: bool, report_path: Path) -> list[str]:
+        extra = (
+            ["--no-tools", "--tools=read,grep,glob"]
+            if _is_readonly_review_card(card, self._settings.review.playbook)
+            else []
+        )
         return [
-            # A Tern block inherits the daemon's environment, not this process's.
             "env",
             f"{CARD_ID_ENV}={card.id}",
-            # A terminal daemon has its own PATH, so resolve the binary the server would run.
             shutil.which("omp") or "omp",
             self._session_flag(card, resume),
-            *self._model_flags(card.preset),
+            *extra,
+            *self._model_flags(card),
             f"--extension={OMP_TURN_REPORT_EXTENSION}",
             f"--hugin-turn-report={report_path}",
             *self._extra_args,
@@ -297,22 +290,6 @@ class OmpAdapter(InteractiveHarnessAdapter):
             provider_error=classify_provider_error(f"{summary}\n{stdout}\n{stderr}"),
         )
 
-    def run_review(
-        self,
-        card: Card,
-        *,
-        cwd: str,
-        prompt: str,
-        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
-    ) -> WorkerRunResult:
-        if self._dry_run_result is not None or not self._live:
-            return self.run_card(card, cwd=cwd, prompt=prompt, on_spawn=on_spawn)
-        # --no-tools keeps only the listed readers: no shell, no edits, no MCP (so no board writes).
-        cmd = ["omp", "-p", "--no-session", "--no-tools", "--tools=read,grep,glob"]
-        cmd.extend(self._model_flags(card.preset))
-        cmd.append(prompt)
-        return self._run_process(card, cmd, cwd=cwd, on_spawn=on_spawn)
-
     def run_card(
         self,
         card: Card,
@@ -334,16 +311,6 @@ class OmpAdapter(InteractiveHarnessAdapter):
                 full_stdout=f"# Dry-Run Output ({card.id})\nNo live worker executed.\n",
             )
         cmd = self.build_command(card, cwd=cwd, prompt=prompt, resume=resume)
-        return self._run_process(card, cmd, cwd=cwd, on_spawn=on_spawn)
-
-    def _run_process(
-        self,
-        card: Card,
-        cmd: list[str],
-        *,
-        cwd: str,
-        on_spawn: Callable[[subprocess.Popen[str]], None] | None,
-    ) -> WorkerRunResult:
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -370,51 +337,15 @@ class OmpAdapter(InteractiveHarnessAdapter):
         )
 
 
-class AcpAdapter(HarnessAdapter):
-    name = "acp"
-
-    def __init__(self, *, dry_run_result: WorkerRunResult | None = None) -> None:
-        self._dry_run_result = dry_run_result
-
-    def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
-        cmd = ["acp-client", "--session", card.session_id, "--cwd", cwd, "--prompt", prompt]
-        if resume:
-            cmd.append("--resume")
-        return cmd
-
-    def build_takeover_command(self, card: Card) -> list[str]:
-        return ["acp-client", "--session", card.session_id, "--resume"]
-
-    def run_card(
-        self,
-        card: Card,
-        *,
-        cwd: str,
-        prompt: str,
-        resume: bool = False,
-        on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
-    ) -> WorkerRunResult:
-        if self._dry_run_result is not None:
-            return self._dry_run_result
-        return WorkerRunResult(
-            exit_code=0,
-            commit_sha="acp0001",
-            test_cmd="acp-headless",
-            summary="Executed via ACP adapter",
-            diff_stat="1 file changed",
-            full_stdout=f"# ACP Output ({card.id})\nExecuted via ACP adapter\n",
-        )
-
-
-def build_attempt_handoff(
+def build_handoff_brief(
     store: BoardStore,
     *,
     card_id: str,
     new_preset: str | None = None,
-    reset_ovnfs: bool = False,
+    reset_workspace: bool = False,
     human_note: str = "",
-) -> AttemptHandoff:
-    """Assemble a bounded deterministic Attempt Handoff Brief for Respawn."""
+) -> HandoffBrief:
+    """Assemble a bounded deterministic HandoffBrief for Respawn."""
     card = store.get_card(card_id)
     if card is None:
         raise ValueError(f"card {card_id} not found")
@@ -423,11 +354,12 @@ def build_attempt_handoff(
         for e in store.list_timeline(card_id)
         if e.trust == TrustLevel.HIGH and e.kind == "human"
     ]
-    return AttemptHandoff(
+    return HandoffBrief(
         card_id=card.id,
         old_preset=card.preset,
         new_preset=new_preset or card.preset,
-        preserve_ovnfs=not reset_ovnfs,
+        kind="respawn",
+        preserve_workspace=not reset_workspace,
         last_exit_code=card.last_exit_code,
         stderr_tail=card.last_stderr_tail,
         diff_stat=card.last_diff_stat,

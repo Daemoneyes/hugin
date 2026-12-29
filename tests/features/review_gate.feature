@@ -1,71 +1,39 @@
-Feature: Post-turn review gate and reviewed-SHA lock
-  A card that changes code can be checked and reviewed before the human sees it, and only the reviewed
-  commit can be merged.
+Feature: Review child-card triage, check command, and reviewed-SHA lock
+  Simple changes stay self-reviewed on the worker card; complex or risky changes spawn an independent
+  read-only Review child card using an explicit --model override, and only the reviewed commit can merge.
 
-  Scenario: Nothing runs until the gate is configured
+  Scenario: On-demand review mode does not spawn a review child automatically
     Given the default review settings
     When the worker finishes its turn
-    Then the card needs review after 1 worker turns and 0 review passes
+    Then the card needs review with 0 review child cards
 
-  Scenario: A clean review passes
-    Given automatic review with no findings
-    When the worker finishes its turn
-    Then the card needs review after 1 worker turns and 1 review passes
-    And the gate report says "Review gate passed"
+  Scenario: Auto mode fast-path spawns a review child with explicit model override on deep preset
+    Given automatic review mode with model "github-copilot/gpt-6.2-sol-1m"
+    When a "deep" preset worker finishes its turn with a diff
+    Then the card needs review with 1 review child cards
+    And the review child uses model "github-copilot/gpt-6.2-sol-1m" and isolation "ephemeral"
 
-  Scenario: A blocking finding is sent back to the worker
-    Given automatic review that reports a "high" finding once
-    When the worker finishes its turn
-    Then the card needs review after 2 worker turns and 2 review passes
-    And the fix turn was asked about "cache key drops the tenant"
-    And the card used 1 fix rounds
+  Scenario: Decision model approves self-review for a simple change in grey zone
+    Given automatic review mode with model "github-copilot/gpt-6.2-sol-1m"
+    And the decision model chooses "self_review" with confidence 0.95
+    When a "cheap" preset worker finishes its turn with a small diff
+    Then the card needs review with 0 review child cards
 
-  Scenario: The fix loop is bounded
-    Given automatic review that always reports a "critical" finding with 2 rounds
-    When the worker finishes its turn
-    Then the card needs review after 3 worker turns and 3 review passes
-    And the gate report says "Review gate FAILED"
-    And the card used 2 fix rounds
+  Scenario: Decision model fails closed to independent review on low confidence
+    Given automatic review mode with model "github-copilot/gpt-6.2-sol-1m"
+    And the decision model chooses "self_review" with confidence 0.40
+    When a "cheap" preset worker finishes its turn with a small diff
+    Then the card needs review with 1 review child cards
 
-  Scenario: Pre-existing and unproven findings do not block
-    Given automatic review that reports only pre-existing and unproven findings
+  Scenario: A failing check command turns evidence red and blocks merging
+    Given the check command "echo boom; exit 3"
     When the worker finishes its turn
-    Then the card needs review after 1 worker turns and 1 review passes
-    And the gate report says "1 advisory, 1 pre-existing excluded"
-
-  Scenario: Unusable reviewer output is left to the human
-    Given automatic review that answers without findings json
-    When the worker finishes its turn
-    Then the card needs review after 1 worker turns and 1 review passes
-    And the gate report says "No usable reviewer output"
-
-  Scenario: Every lens reviews the change and the summary is recorded
-    Given automatic review with one extra lens and a summary skill
-    When the worker finishes its turn
-    Then the card needs review after 1 worker turns and 3 review passes
-    And the gate report says "Summary:"
-
-  Scenario: Evidence submitted during the turn is still gated
-    Given automatic review that reports a "high" finding once
-    And the worker submits evidence during each turn
-    When the worker finishes its turn
-    Then the card needs review after 2 worker turns and 2 review passes
-
-  Scenario: A failing check command is retried and then blocks merging
-    Given the check command "echo boom; exit 3" with 1 rounds
-    When the worker finishes its turn
-    Then the card needs review after 2 worker turns and 0 review passes
-    And the gate report says "exited 3"
+    Then the card needs review with 0 review child cards
+    And the check report says "exited 3"
     And merging is refused because of "failing verify gates"
 
-  Scenario: A check command passes once the worker fixes the checkout
-    Given the check command "test -f turn-2" with 2 rounds
-    When the worker finishes its turn
-    Then the card needs review after 2 worker turns and 0 review passes
-    And merging succeeds
-
   Scenario: Blocking a card ends its running check
-    Given the check command "touch ../check-started; sleep 60" with 0 rounds
+    Given the check command "touch ../check-started; sleep 60"
     When the human blocks the card while the check runs
     Then the card stays blocked and the run ends
 

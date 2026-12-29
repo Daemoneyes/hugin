@@ -7,38 +7,56 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from hugin.router import RoutesConfig, load_routes_toml
-
 SESSION_BACKEND_CHOICES = ("auto", "subprocess")
-TIER2_MODES = ("off", "on_demand", "auto")
-# Ordered from worst to mildest; unproven findings are downgraded to the last one.
-REVIEW_SEVERITIES = ("critical", "high", "medium", "low")
+REVIEW_MODES = ("off", "on_demand", "auto")
+DECISION_API_STYLES = ("openai", "single_token")
 
 
 @dataclass(slots=True)
 class ReviewSettings:
-    """The `[review]` table of hugin.toml; the defaults run no automatic gate."""
+    """The `[review]` table of hugin.toml.
 
-    tier1_skill: str = ""
-    tier2_mode: str = "on_demand"
-    tier2_preset: str = "deep"
-    tier2_lenses: list[str] = field(default_factory=list)
+    Review runs as an independent read-only Review child card using explicit `--model` values
+    from `models` (decoupled from write-code presets). Adding a second model in `models` reserves
+    multi-model adversarial debate (up to `max_debate_rounds` before human escalation).
+    """
+
     check_cmd: str = ""
-    rounds: int = 2
-    must_fix: list[str] = field(default_factory=lambda: ["critical", "high"])
+    mode: str = "on_demand"  # "off" | "on_demand" | "auto"
+    models: list[str] = field(default_factory=lambda: ["github-copilot/gpt-6.2-sol-1m"])
+    playbook: str = "prompts/review.md"
+    max_debate_rounds: int = 3
+    auto_min_diff_lines: int = 120
+    auto_min_diff_files: int = 4
 
     def __post_init__(self) -> None:
-        if self.tier2_mode not in TIER2_MODES:
-            raise ValueError(f"review.tier2_mode must be one of {TIER2_MODES}, got {self.tier2_mode!r}")
-        if self.rounds < 0:
-            raise ValueError(f"review.rounds must not be negative, got {self.rounds}")
-        if unknown := set(self.must_fix) - set(REVIEW_SEVERITIES):
-            raise ValueError(f"review.must_fix has unknown severities: {sorted(unknown)}")
+        if self.mode not in REVIEW_MODES:
+            raise ValueError(f"review.mode must be one of {REVIEW_MODES}, got {self.mode!r}")
+        if self.max_debate_rounds < 1:
+            raise ValueError(f"review.max_debate_rounds must be >= 1, got {self.max_debate_rounds}")
 
     @property
-    def active(self) -> bool:
-        """Whether anything runs automatically after a worker turn."""
-        return bool(self.check_cmd or self.tier1_skill) or self.tier2_mode == "auto"
+    def primary_model(self) -> str:
+        return self.models[0] if self.models else ""
+
+
+@dataclass(slots=True)
+class DecisionSettings:
+    """The `[decision]` table of hugin.toml for pluggable lifecycle decision models."""
+
+    enabled: bool = False
+    base_url: str = ""
+    api_key_cmd: str = ""
+    model: str = ""
+    api_style: str = "openai"  # "openai" | "single_token"
+    timeout_seconds: float = 5.0
+    confidence_threshold: float = 0.65
+
+    def __post_init__(self) -> None:
+        if self.api_style not in DECISION_API_STYLES:
+            raise ValueError(
+                f"decision.api_style must be one of {DECISION_API_STYLES}, got {self.api_style!r}"
+            )
 
 
 @dataclass(slots=True)
@@ -60,6 +78,7 @@ class RuntimeSettings:
     notify_cmd: str = ""
     preset_escalation: list[str] = field(default_factory=lambda: ["cheap", "standard", "deep"])
     review: ReviewSettings = field(default_factory=ReviewSettings)
+    decision: DecisionSettings = field(default_factory=DecisionSettings)
 
     def __post_init__(self) -> None:
         if self.session_backend not in SESSION_BACKEND_CHOICES:
@@ -82,12 +101,9 @@ class PresetSpec:
 @dataclass(slots=True)
 class WorkspaceProviderSpec:
     name: str
-    kind: str  # "ovnfs" | "git_worktree" | "direct" | "command"
+    kind: str  # "ovnfs" | "git_worktree" | "direct"
     binary: str = ""
     label: str = ""
-    create_cmd: list[str] = field(default_factory=list)
-    diff_cmd: list[str] = field(default_factory=list)
-    remove_cmd: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -143,16 +159,27 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
         return defaults
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     review = raw.get("review", {})
-    base = defaults.review
+    base_rev = defaults.review
+    decision = raw.get("decision", {})
+    base_dec = defaults.decision
     return RuntimeSettings(
         review=ReviewSettings(
-            tier1_skill=str(review.get("tier1_skill", base.tier1_skill)),
-            tier2_mode=str(review.get("tier2_mode", base.tier2_mode)),
-            tier2_preset=str(review.get("tier2_preset", base.tier2_preset)),
-            tier2_lenses=[str(x) for x in review.get("tier2_lenses", base.tier2_lenses)],
-            check_cmd=str(review.get("check_cmd", base.check_cmd)),
-            rounds=int(review.get("rounds", base.rounds)),
-            must_fix=[str(x).lower() for x in review.get("must_fix", base.must_fix)],
+            check_cmd=str(review.get("check_cmd", base_rev.check_cmd)),
+            mode=str(review.get("mode", review.get("tier2_mode", base_rev.mode))),
+            models=[str(x) for x in review.get("models", base_rev.models)],
+            playbook=str(review.get("playbook", base_rev.playbook)),
+            max_debate_rounds=int(review.get("max_debate_rounds", base_rev.max_debate_rounds)),
+            auto_min_diff_lines=int(review.get("auto_min_diff_lines", base_rev.auto_min_diff_lines)),
+            auto_min_diff_files=int(review.get("auto_min_diff_files", base_rev.auto_min_diff_files)),
+        ),
+        decision=DecisionSettings(
+            enabled=bool(decision.get("enabled", base_dec.enabled)),
+            base_url=str(decision.get("base_url", base_dec.base_url)),
+            api_key_cmd=str(decision.get("api_key_cmd", base_dec.api_key_cmd)),
+            model=str(decision.get("model", base_dec.model)),
+            api_style=str(decision.get("api_style", base_dec.api_style)),
+            timeout_seconds=float(decision.get("timeout_seconds", base_dec.timeout_seconds)),
+            confidence_threshold=float(decision.get("confidence_threshold", base_dec.confidence_threshold)),
         ),
         done_archive_after_hours=float(raw.get("done_archive_after_hours", defaults.done_archive_after_hours)),
         blocked_dim_after_hours=float(raw.get("blocked_dim_after_hours", defaults.blocked_dim_after_hours)),
@@ -169,9 +196,7 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
         tern_unreachable_grace_seconds=float(
             raw.get("tern_unreachable_grace_seconds", defaults.tern_unreachable_grace_seconds)
         ),
-        worker_timeout_seconds=float(
-            raw.get("worker_timeout_seconds", defaults.worker_timeout_seconds)
-        ),
+        worker_timeout_seconds=float(raw.get("worker_timeout_seconds", defaults.worker_timeout_seconds)),
         notify_cmd=str(raw.get("notify_cmd", defaults.notify_cmd)),
         preset_escalation=[str(x) for x in raw.get("preset_escalation", defaults.preset_escalation)],
     )
@@ -199,9 +224,6 @@ def load_workspaces_config(config_dir: Path | None = None) -> WorkspacesConfig:
             kind=str(body.get("kind", name)),
             binary=str(body.get("binary", "")),
             label=str(body.get("label", name)),
-            create_cmd=[str(x) for x in body.get("create_cmd", [])],
-            diff_cmd=[str(x) for x in body.get("diff_cmd", [])],
-            remove_cmd=[str(x) for x in body.get("remove_cmd", [])],
         )
     if "direct" not in providers:
         providers["direct"] = WorkspaceProviderSpec(name="direct", kind="direct", label="direct (no CoW)")
@@ -260,10 +282,3 @@ def load_prompt_text(prompt_rel_path: str, config_dir: Path | None = None) -> st
     if path is None:
         return ""
     return path.read_text(encoding="utf-8").strip()
-
-
-def load_routes(config_dir: Path | None = None) -> RoutesConfig:
-    path = _resolve_file("routes.toml", config_dir)
-    if path is None:
-        return load_routes_toml(repo_defaults_dir() / "routes.toml")
-    return load_routes_toml(path)

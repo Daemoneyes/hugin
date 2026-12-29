@@ -52,21 +52,21 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
     And the Tern session "hugin-hug-1" is closed by the human
-    Then card "HUG-1" is "failed"
+    Then card "HUG-1" is "blocked"
 
   Scenario: A worker process that exits before finishing a turn fails the card
     Given Tern is available
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
     And the Tern worker process exits with status 0
-    Then card "HUG-1" is "failed"
+    Then card "HUG-1" is "blocked"
 
   Scenario: A turn that ends in a permanent model error fails the card
     Given Tern is available
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
     And the Tern worker turn ends with the error "unknown model gpt-unknown"
-    Then card "HUG-1" is "failed"
+    Then card "HUG-1" is "blocked"
 
   Scenario: Evidence submitted during the turn keeps an unmerged checkout in needs_review
     Given Tern is available

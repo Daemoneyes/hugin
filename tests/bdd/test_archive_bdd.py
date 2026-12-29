@@ -76,7 +76,9 @@ def mixed_board(archive: ArchiveCtx) -> None:
 @given("the card is marked done")
 @when("the card is marked done")
 def mark_done(archive: ArchiveCtx) -> None:
-    archive.store.update_status(CARD_ID, CardStatus.DONE)
+    card = archive.store.get_card(CARD_ID)
+    assert card is not None
+    archive.store.update_status(CARD_ID, CardStatus.DONE, expected_version=card.version)
 
 
 @when(parsers.parse("{hours:d} hours pass"))
@@ -87,15 +89,6 @@ def hours_pass(archive: ArchiveCtx, hours: int) -> None:
 @when("a note is added to the card")
 def add_note(archive: ArchiveCtx) -> None:
     archive.store.append_timeline(CARD_ID, kind="human", actor="You", text="still looking")
-
-
-@when("an overlap event is recorded on the card")
-def record_overlap(archive: ArchiveCtx) -> None:
-    store = archive.store
-    store.create_card(card_id="HUG-2", title="Other", status=CardStatus.RUNNING)
-    store.declare_active_paths("HUG-2", ["a.py"])
-    # Overlap entries are written without bumping the card's updated_at.
-    assert store.declare_active_paths(CARD_ID, ["a.py"])
 
 
 @when("maintenance runs")

@@ -13,7 +13,7 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from hugin.models import Card, CardStatus
+from hugin.models import Card
 
 # A backtick fence cannot have backticks after it: such a line is inline code.
 _FENCE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})")
@@ -340,7 +340,7 @@ def summary_line(text: str) -> str:
     return ""
 
 
-def _diff_footprint(diff_stat: str) -> dict[str, Any]:
+def diff_footprint(diff_stat: str) -> dict[str, Any]:
     """Per-file line counts from `git diff --stat` or `ovnfs diff --stat` output.
 
     Totals come from the summary line when there is one. git scales the graph of large changes, so its
@@ -375,9 +375,7 @@ def _diff_footprint(diff_stat: str) -> dict[str, Any]:
 def result_view(card: Card) -> dict[str, Any] | None:
     """Structured outcome of the latest worker turn, or None when the card has none yet."""
     decisions = [d.to_dict() for d in card.decisions]
-    if card.status == CardStatus.FAILED:
-        # Evidence belongs to an earlier turn, so a failed attempt never borrows its gates. A run lost
-        # without an exit status keeps whatever code preceded it, hence zero is not reported.
+    if card.is_failed_run:
         return {
             "failed": True,
             "exit_code": card.last_exit_code or None,
@@ -386,7 +384,7 @@ def result_view(card: Card) -> dict[str, Any] | None:
             "summary": summary_line(card.last_stderr_tail),
             "decisions": decisions,
             "decision_ack_required": card.decision_ack_required,
-            **_diff_footprint(card.last_diff_stat),
+            **diff_footprint(card.last_diff_stat),
         }
     ev = card.evidence
     if ev is None:
@@ -400,7 +398,7 @@ def result_view(card: Card) -> dict[str, Any] | None:
             "summary": "",
             "decisions": decisions,
             "decision_ack_required": card.decision_ack_required,
-            **_diff_footprint(""),
+            **diff_footprint(""),
         }
     return {
         "failed": False,
@@ -410,5 +408,5 @@ def result_view(card: Card) -> dict[str, Any] | None:
         "summary": summary_line(ev.summary),
         "decisions": decisions,
         "decision_ack_required": card.decision_ack_required,
-        **_diff_footprint(ev.diff_stat),
+        **diff_footprint(ev.diff_stat),
     }

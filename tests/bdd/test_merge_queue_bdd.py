@@ -114,7 +114,7 @@ def when_merge_called_done(ctx: MergeCtx, card_id: str) -> None:
 @given(parsers.parse('card "{card_id}" is auto-started depending on "{dep}"'))
 @when(parsers.parse('card "{card_id}" is auto-started depending on "{dep}"'))
 def auto_start(ctx: MergeCtx, card_id: str, dep: str) -> None:
-    arguments = {"title": card_id, "auto_start": True, "depends_on_id": dep}
+    arguments = {"title": card_id, "auto_start": True, "depends_on_ids": [dep]}
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
     request["params"] = {"name": "board_create_card", "arguments": arguments}
     out = io.StringIO()

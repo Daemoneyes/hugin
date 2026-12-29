@@ -1,4 +1,4 @@
-"""Minimal JSON-RPC 2.0 MCP stdio server exposing Hugin's role-scoped atomic tools."""
+"""Minimal JSON-RPC 2.0 MCP stdio server exposing Hugin's 7 role-scoped atomic tools."""
 
 from __future__ import annotations
 
@@ -7,17 +7,19 @@ import os
 import sys
 from typing import Any, TextIO
 
-from hugin.adapters import build_attempt_handoff
+from hugin.adapters import build_handoff_brief
 from hugin.config import load_presets, load_prompt_text
+from hugin.decision import check_trust_redline
 from hugin.models import (
     CARD_ID_ENV,
     DEFAULT_PLAYBOOK,
-    ISOLATION_ALIASES,
     ISOLATION_MODES,
+    LEGACY_ISOLATION_MAP,
     CardStatus,
     Priority,
     TrustLevel,
     is_playbook_path,
+    normalize_isolation,
 )
 from hugin.store import BoardStore
 
@@ -45,21 +47,18 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string"},
                 "description": {"type": "string", "description": "Task instructions for the worker."},
                 "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3", "DEEP"]},
-                "lane": {"type": "string"},
-                "project_id": {"type": "string", "description": "Stable project identifier for project-scoped card sequences."},
+                "project_id": {"type": "string", "description": "Stable project identifier for card sequences."},
                 "project_prefix": {"type": "string", "description": "Uppercase card ID prefix, such as ALP."},
-                "project": {"type": "string", "description": "Alias for project_id."},
-                "prefix": {"type": "string", "description": "Alias for project_prefix."},
                 "parent_id": {"type": "string"},
-                "depends_on_id": {"type": "string"},
                 "depends_on_ids": {"type": "array", "items": {"type": "string"}},
                 "origin": {"type": "string"},
                 "preset": {"type": "string", "description": "A preset name from presets.toml."},
+                "model_override": {"type": "string", "description": "Explicit --model ID overriding preset."},
                 "inject_prompt": {
                     "type": "string",
                     "description": "Playbook file such as prompts/implement.md. Task text goes in description.",
                 },
-                "isolation": {"type": "string", "enum": [*ISOLATION_MODES, *ISOLATION_ALIASES]},
+                "isolation": {"type": "string", "enum": [*ISOLATION_MODES, *LEGACY_ISOLATION_MAP]},
                 "auto_start": {"type": "boolean"},
             },
             "required": ["title"],
@@ -67,7 +66,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "board_get_card",
-        "description": "Get full card state, timeline, and active overlap info.",
+        "description": "Get full card state and timeline.",
         "inputSchema": {
             "type": "object",
             "properties": {"card_id": {"type": "string"}},
@@ -76,13 +75,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "board_respawn",
-        "description": "Respawn a worker with an automatic Attempt Handoff Brief (preserves ovnfs by default).",
+        "description": "Respawn a worker with an automatic Handoff Brief (preserves checkout by default).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "card_id": {"type": "string"},
                 "new_preset": {"type": "string"},
-                "reset_ovnfs": {"type": "boolean"},
+                "reset_workspace": {"type": "boolean"},
                 "note": {"type": "string"},
             },
             "required": ["card_id"],
@@ -163,23 +162,10 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["card_id", "question"],
         },
     },
-    {
-        "name": "card_flag_conflict",
-        "description": "Declare active_paths for a running card and detect zero-A2A overlaps.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "card_id": {"type": "string"},
-                "paths": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["card_id", "paths"],
-        },
-    },
 ]
 
 
 def _card_config(args: dict[str, Any]) -> tuple[str, str, str]:
-    """Validate and normalize the preset, playbook, and isolation of a new card."""
     preset = str(args.get("preset", "standard"))
     presets = load_presets()
     if preset not in presets:
@@ -190,10 +176,7 @@ def _card_config(args: dict[str, Any]) -> tuple[str, str, str]:
             f"inject_prompt must name an existing playbook such as {DEFAULT_PLAYBOOK}; "
             "put task instructions in description"
         )
-    requested = str(args.get("isolation", "ovnfs_mergeable"))
-    isolation = ISOLATION_ALIASES.get(requested, requested)
-    if isolation not in ISOLATION_MODES:
-        raise ValueError(f"unknown isolation {requested!r}; expected one of {', '.join(ISOLATION_MODES)}")
+    isolation = normalize_isolation(str(args.get("isolation", "mergeable")))
     return preset, playbook, isolation
 
 
@@ -207,6 +190,7 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         if unknown:
             raise ValueError(f"unknown arguments: {', '.join(sorted(unknown))}")
         preset, playbook, isolation = _card_config(args)
+        title = str(args["title"])
         own_card_id = os.environ.get(CARD_ID_ENV)
         if own_card_id:
             requested_parent = args.get("parent_id")
@@ -217,30 +201,30 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             parent_id: str | None = own_card_id
             origin = "agent_derived"
             trust = TrustLevel.MEDIUM
-            # Only read-only ephemeral children may auto-start when spawned by a worker.
-            auto_start = bool(args.get("auto_start", False)) and isolation == "ovnfs_ephemeral"
+            auto_start = bool(args.get("auto_start", False)) and isolation == "ephemeral"
         else:
             parent_id = args.get("parent_id")
             origin = str(args.get("origin", "user_direct"))
             trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
-            auto_start = bool(args.get("auto_start", False)) and trust == TrustLevel.HIGH
+            auto_start = (
+                bool(args.get("auto_start", False))
+                and trust == TrustLevel.HIGH
+                and check_trust_redline(title=title, trust=trust) is None
+            )
         card = store.create_card(
-            title=str(args["title"]),
+            title=title,
             description=str(args.get("description", "")),
             priority=Priority(str(args.get("priority", "P1"))),
-            lane=str(args.get("lane", "standard")),
             status=CardStatus.AWAITING_APPROVAL,
-            project_id=args.get("project_id") or args.get("project"),
-            project=args.get("project"),
-            project_prefix=args.get("project_prefix") or args.get("prefix"),
-            prefix=args.get("prefix"),
+            project_id=args.get("project_id"),
+            project_prefix=args.get("project_prefix"),
             parent_id=parent_id,
-            depends_on_id=args.get("depends_on_id"),
             depends_on_ids=args.get("depends_on_ids"),
             auto_start=auto_start,
             origin=origin,
             trust=trust,
             preset=preset,
+            model_override=str(args.get("model_override", "")),
             inject_prompt=playbook,
             isolation=isolation,
         )
@@ -250,23 +234,24 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         found = store.get_card(cid)
         if found is None:
             raise ValueError(f"card {cid} not found")
-        return {"card": found.to_dict(timeline=store.list_timeline(cid), overlap=store.get_overlap_for_card(cid))}
+        return {"card": found.to_dict(timeline=store.list_timeline(cid))}
     if name == "board_respawn":
         own_card_id = os.environ.get(CARD_ID_ENV)
         if own_card_id:
             raise ValueError(f"board_respawn is forbidden inside worker context ({own_card_id})")
         cid = str(args["card_id"])
-        handoff = build_attempt_handoff(
+        reset_ws = bool(args.get("reset_workspace", False))
+        handoff = build_handoff_brief(
             store,
             card_id=cid,
             new_preset=args.get("new_preset"),
-            reset_ovnfs=bool(args.get("reset_ovnfs", False)),
+            reset_workspace=reset_ws,
             human_note=str(args.get("note", "")),
         )
         card = store.respawn_card(
             card_id=cid,
             new_preset=args.get("new_preset"),
-            reset_ovnfs=bool(args.get("reset_ovnfs", False)),
+            reset_workspace=reset_ws,
             handoff=handoff,
         )
         return {"card": card.to_dict(), "handoff_prompt": handoff.render_prompt()}
@@ -304,9 +289,6 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             raise ValueError(f"card_request_decision is limited to your own card {own}, not {cid}")
         card = store.request_feedback(cid, str(args["question"]))
         return {"card": card.to_dict()}
-    if name == "card_flag_conflict":
-        overlaps = store.declare_active_paths(str(args["card_id"]), [str(p) for p in args["paths"]])
-        return {"overlaps": overlaps}
     raise ValueError(f"unknown tool: {name}")
 
 
@@ -322,7 +304,7 @@ def serve_mcp_stdio(store: BoardStore, *, stdin: TextIO | None = None, stdout: T
         method = req.get("method", "")
         params = req.get("params") or {}
         if req_id is None:
-            continue  # notification
+            continue
         try:
             if method == "initialize":
                 result: dict[str, Any] = {

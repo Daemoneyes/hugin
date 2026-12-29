@@ -40,15 +40,6 @@ Feature: Card kind, idle auto-archive and history
     And maintenance runs
     Then the card has status "archived"
 
-  Scenario: Timeline entries that do not touch the card still count as activity
-    Given a card titled "Ship it" with playbook "prompts/implement.md"
-    And the card is marked done
-    When 71 hours pass
-    And an overlap event is recorded on the card
-    And 71 hours pass
-    And maintenance runs
-    Then the card has status "done"
-
   Scenario: History lists finished cards, most recently active first
     Given a board with finished and unfinished cards
     When the history is requested with ""

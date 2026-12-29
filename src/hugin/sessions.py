@@ -88,12 +88,10 @@ class SubprocessBackend(SessionBackend):
 
     name = "headless"
 
-    def __init__(self, adapter: HarnessAdapter, settings: RuntimeSettings, *, review: bool = False) -> None:
+    def __init__(self, adapter: HarnessAdapter, settings: RuntimeSettings) -> None:
         self._adapter = adapter
         self._settings = settings
-        self._review = review
         self._lock = threading.Lock()
-        # Parallel review lenses give one card several live processes.
         self._procs: dict[str, set[subprocess.Popen[str]]] = {}
 
     def can_start(self) -> bool:
@@ -122,8 +120,6 @@ class SubprocessBackend(SessionBackend):
             on_pid(proc.pid)
 
         try:
-            if self._review:
-                return self._adapter.run_review(card, cwd=cwd, prompt=prompt, on_spawn=_on_spawn)
             return self._adapter.run_card(card, cwd=cwd, prompt=prompt, resume=resume, on_spawn=_on_spawn)
         finally:
             with self._lock:

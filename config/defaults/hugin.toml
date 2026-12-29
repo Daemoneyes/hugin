@@ -23,11 +23,11 @@ tern_unreachable_grace_seconds = 30.0
 # Maximum wall-clock seconds per worker run; 0 disables the circuit breaker
 worker_timeout_seconds = 3600.0
 
-# Optional command executed once for each card/status notification: needs_review, blocked, failed,
-# or resolving_conflict. It runs non-blockingly with HUGIN_CARD_ID, HUGIN_CARD_TITLE, and HUGIN_CARD_STATUS.
+# Optional command executed once for each card/status notification: needs_review, blocked, or
+# resolving_conflict. Runs non-blockingly with HUGIN_CARD_ID, HUGIN_CARD_TITLE, HUGIN_CARD_STATUS.
 notify_cmd = ""
 
-# Weakest to strongest. A failed merge-conflict resolution is retried once on the next preset.
+# Weakest to strongest write-code presets. Failed conflict resolution retries on the next preset.
 preset_escalation = ["cheap", "standard", "deep"]
 
 # Preview sizing (full stdout/stderr is ALWAYS persisted to disk without truncation)
@@ -35,20 +35,30 @@ summary_preview_chars = 240
 stderr_tail_lines = 40
 human_notes_context_limit = 5
 
-# Post-turn review gate for cards that change code (not ephemeral research). Disabled by default: nothing
-# runs automatically until check_cmd or tier1_skill is set, or tier2_mode is "auto".
-# Keep this table last: TOML assigns every following key to it.
+# Independent Review child-card settings (uses explicit --model values, decoupled from presets).
 [review]
-# Shell command run in the card's checkout after a worker turn (env HUGIN_CARD_ID); non-zero fails the gate
+# Optional shell command run in the checkout after a worker turn (env HUGIN_CARD_ID); non-zero turns evidence red
 check_cmd = ""
-# Prompt file summarizing the change on the card timeline, run on the weakest preset; "" disables it
-tier1_skill = ""
-# "off": no reviewer at all. "on_demand": only the Dashboard's Deep Review. "auto": review every turn.
-tier2_mode = "on_demand"
-tier2_preset = "deep"
-# Extra read-only review prompts run in parallel with prompts/review.md, e.g. ["prompts/lens-db.md"]
-tier2_lenses = []
-# Automatic fix turns before a failing card is handed to the human
-rounds = 2
-# Severities that fail the gate: critical, high, medium, low
-must_fix = ["critical", "high"]
+# "off": no review child cards. "on_demand": Dashboard Deep Review button only. "auto": Fast Path + [decision] triage.
+mode = "on_demand"
+# Ordered reviewer model IDs passed directly via --model. Add a 2nd model (e.g. "github-copilot/claude-opus-5.6-1m")
+# for multi-model adversarial review rounds.
+models = ["github-copilot/gpt-6.2-sol-1m"]
+playbook = "prompts/review.md"
+# Reserved cap for multi-model adversarial debate rounds before escalating to the human.
+max_debate_rounds = 3
+# Fast Path thresholds for auto-spawning a Review child card when mode = "auto"
+auto_min_diff_lines = 120
+auto_min_diff_files = 4
+
+# Pluggable lifecycle decision model (Fast Path red-lines always run above it; fails closed on error/low confidence).
+[decision]
+enabled = false
+base_url = ""
+# Shell command outputting the API key (or set HUGIN_DECISION_API_KEY env var)
+api_key_cmd = ""
+model = ""
+# "openai" (JSON choice+confidence) or "single_token" (max_tokens=1 A/B/C classifier)
+api_style = "openai"
+timeout_seconds = 5.0
+confidence_threshold = 0.65

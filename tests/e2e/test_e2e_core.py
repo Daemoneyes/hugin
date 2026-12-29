@@ -40,11 +40,8 @@ def test_e2e_http_dashboard_approve_override_respawn_and_force_done(tmp_path: Pa
         priority=Priority.P0,
         status=CardStatus.AWAITING_APPROVAL,
         preset="standard",
-        recommended_preset="standard",
         inject_prompt="prompts/rca.md",
-        recommended_prompt="prompts/rca.md",
-        isolation="ovnfs_ephemeral",
-        recommended_isolation="ovnfs_ephemeral",
+        isolation="ephemeral",
     )
 
     server = HuginHTTPServer(("127.0.0.1", 0), store=store)
@@ -65,7 +62,7 @@ def test_e2e_http_dashboard_approve_override_respawn_and_force_done(tmp_path: Pa
                 "card_id": "HUG-104",
                 "preset": "deep",
                 "inject_prompt": "prompts/rca.md",
-                "isolation": "ovnfs_ephemeral",
+                "isolation": "ephemeral",
                 "comment": "Focus on envoy 503 first",
             },
         )
@@ -75,12 +72,11 @@ def test_e2e_http_dashboard_approve_override_respawn_and_force_done(tmp_path: Pa
         card = next(c for c in state["cards"] if c["id"] == "HUG-104")
         assert card["status"] == "running"
         assert card["preset"] == "deep"
-        assert len(state["overrides"]) == 1
 
-        # Respawn preserving ovnfs by default + preset upgrade
+        # Respawn preserving workspace by default + preset upgrade
         res_r = _http_json(
             f"{base}/api/action",
-            {"kind": "respawn", "card_id": "HUG-104", "preset": "agy-fusion", "reset_ovnfs": False, "note": "Check pool"},
+            {"kind": "respawn", "card_id": "HUG-104", "preset": "deep", "reset_workspace": False, "note": "Check pool"},
         )
         assert res_r["ok"] is True
 

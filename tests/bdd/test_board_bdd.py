@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +10,16 @@ import pytest
 from conftest import WAIT_SECONDS, FakeTern, HeldWorkerAdapter
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from hugin.adapters import MockAdapter, OmpAdapter, WorkerRunResult, build_attempt_handoff
-from hugin.config import init_user_config, load_presets
+from hugin.adapters import MockAdapter, OmpAdapter, WorkerRunResult, build_handoff_brief
+from hugin.config import DecisionSettings, init_user_config, load_presets
+from hugin.decision import (
+    DecisionChoice,
+    LifecycleDecider,
+    LifecycleOutcome,
+    StaticDecisionClient,
+    check_trust_redline,
+)
 from hugin.models import Card, CardStatus, Priority, TrustLevel
-from hugin.router import DecisionRouter, ProbeAnswer, StaticDecisionClient, default_routes_config
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore, SimulatedClock
 
@@ -26,11 +32,10 @@ scenarios("../features/execution_safety.feature")
 class BddCtx:
     clock: SimulatedClock
     store: BoardStore
-    router: DecisionRouter | None = None
     last_error: Exception | None = None
-    last_decision: Any = None
+    last_outcome: LifecycleOutcome | None = None
+    last_redline: str | None = None
     last_card_id: str | None = None
-    last_overlaps: list[dict[str, Any]] = field(default_factory=list)
     last_handoff: Any = None
     runner: WorkerRunner | None = None
     adapter: _AskingAdapter | None = None
@@ -50,11 +55,7 @@ def given_isolated_board(ctx: BddCtx) -> None:
 
 @when(parsers.parse('project "{project_id}" with prefix "{prefix}" creates card "{title}"'))
 def when_create_project_card(ctx: BddCtx, project_id: str, prefix: str, title: str) -> None:
-    card = ctx.store.create_card(
-        title=title,
-        project_id=project_id,
-        project_prefix=prefix,
-    )
+    card = ctx.store.create_card(title=title, project_id=project_id, project_prefix=prefix)
     ctx.last_card_id = card.id
 
 
@@ -65,14 +66,9 @@ def then_project_has_card(ctx: BddCtx, project_id: str, card_id: str) -> None:
     assert card.project_id == project_id
 
 
-@given("an isolated Hugin board with default routes config")
-def given_board_with_routes(ctx: BddCtx) -> None:
-    ctx.router = DecisionRouter(default_routes_config())
-
-
 @when(parsers.parse('a parent card "{card_id}" is created in lane "{lane}"'))
 def when_create_parent(ctx: BddCtx, card_id: str, lane: str) -> None:
-    ctx.store.create_card(card_id=card_id, title=f"Parent {card_id}", priority=Priority.DEEP, lane=lane)
+    ctx.store.create_card(card_id=card_id, title=f"Parent {card_id}", priority=Priority.DEEP)
 
 
 @when(parsers.parse('a subtask "{sub_id}" is created under "{parent_id}"'))
@@ -81,7 +77,6 @@ def when_create_subtask(ctx: BddCtx, sub_id: str, parent_id: str) -> None:
         card_id=sub_id,
         title=f"Subtask {sub_id}",
         priority=Priority.DEEP,
-        lane="deep",
         parent_id=parent_id,
         status=CardStatus.RUNNING,
     )
@@ -93,9 +88,8 @@ def when_create_dep_subtask(ctx: BddCtx, sub_id: str, parent_id: str, dep_id: st
         card_id=sub_id,
         title=f"Subtask {sub_id}",
         priority=Priority.DEEP,
-        lane="deep",
         parent_id=parent_id,
-        depends_on_id=dep_id,
+        depends_on_ids=[dep_id],
         status=CardStatus.BLOCKED,
     )
 
@@ -107,7 +101,6 @@ def then_reject_2_level(ctx: BddCtx, sub_id: str) -> None:
             card_id=f"{sub_id}.1",
             title="Illegal nested",
             priority=Priority.DEEP,
-            lane="deep",
             parent_id=sub_id,
         )
 
@@ -146,12 +139,9 @@ def when_running_card(ctx: BddCtx, card_id: str) -> None:
 @when(parsers.parse('an AI worker submits passing evidence at commit_sha "{sha}" for "{card_id}"'))
 def when_passing_evidence_sha(ctx: BddCtx, sha: str, card_id: str) -> None:
     ctx.store.submit_evidence(
-        card_id=card_id,
-        commit_sha=sha,
-        test_cmd="pytest -q",
-        exit_code=0,
-        summary="green",
+        card_id=card_id, commit_sha=sha, test_cmd="pytest -q", exit_code=0, summary="green"
     )
+
 
 @when(parsers.parse('an AI worker submits failing evidence with exit code {code:d} for "{card_id}"'))
 def when_failing_evidence(ctx: BddCtx, code: int, card_id: str) -> None:
@@ -220,7 +210,7 @@ def then_card_dimmed(ctx: BddCtx, card_id: str, status: str) -> None:
 
 @when(parsers.parse('an external wake event arrives for "{card_id}"'))
 def when_wake_event(ctx: BddCtx, card_id: str) -> None:
-    ctx.store.wake_blocked_card(card_id, reason="External Jira comment arrived")
+    ctx.store.unblock_card(card_id, note="External Jira comment arrived")
 
 
 @then(parsers.parse('card "{card_id}" has status "{status}" and dimmed false'))
@@ -233,102 +223,53 @@ def then_card_bright(ctx: BddCtx, card_id: str, status: str) -> None:
 
 @when(
     parsers.parse(
-        'a {origin} event "{title}" is routed with probes complexity={c} playbook={p} mutability={m} confidence={conf:f}'
+        'a running card "{card_id}" fails with stderr "{stderr}" and decision model chooses "{choice}" with confidence {conf:f}'
     )
 )
-def when_route_event(
-    ctx: BddCtx, origin: str, title: str, c: str, p: str, m: str, conf: float
-) -> None:
-    assert ctx.router is not None
-    trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
-    client = StaticDecisionClient(
-        {
-            "complexity": ProbeAnswer(choice=c, confidence=conf),
-            "playbook": ProbeAnswer(choice=p, confidence=conf),
-            "mutability": ProbeAnswer(choice=m, confidence=conf),
-            "priority": ProbeAnswer(choice="P1", confidence=conf),
-        }
+def when_failure_classified(ctx: BddCtx, card_id: str, stderr: str, choice: str, conf: float) -> None:
+    card = ctx.store.get_card(card_id) or ctx.store.create_card(
+        card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING
     )
-    decision = ctx.router.route(title=title, origin=origin, trust=trust, client=client)
-    ctx.last_decision = decision
-    status = CardStatus.RUNNING if decision.approval == "auto" else CardStatus.AWAITING_APPROVAL
-    card = ctx.store.create_card(
-        card_id="HUG-1",
-        title=title,
-        priority=decision.priority,
-        status=status,
-        preset=decision.preset,
-        recommended_preset=decision.preset,
-        inject_prompt=decision.inject_prompt,
-        recommended_prompt=decision.inject_prompt,
-        isolation=decision.isolation,
-        recommended_isolation=decision.isolation,
-        route_matched=decision.route_name,
-        origin=origin,
-        trust=trust,
+    decider = LifecycleDecider(
+        decision_settings=DecisionSettings(enabled=True, confidence_threshold=0.65),
+        client=StaticDecisionClient(DecisionChoice(choice=choice, confidence=conf, reason="test")),
     )
-    ctx.last_card_id = card.id
-
-
-@when(
-    parsers.parse(
-        'an {origin} event "{title}" is routed with probes complexity={c} playbook={p} mutability={m} confidence={conf:f}'
+    ctx.last_outcome = decider.classify_failure(
+        card,
+        exit_code=1,
+        stderr_tail=stderr,
+        provider_kind="unknown",
+        provider_retryable=False,
+        retries_used=0,
+        max_retries=3,
     )
-)
-def when_route_event_an(
-    ctx: BddCtx, origin: str, title: str, c: str, p: str, m: str, conf: float
-) -> None:
-    when_route_event(ctx, origin, title, c, p, m, conf)
 
 
-@then(
-    parsers.parse(
-        'the routed decision selects preset "{preset}" prompt "{prompt}" isolation "{iso}" approval "{approval}"'
-    )
-)
-def then_routed_full(ctx: BddCtx, preset: str, prompt: str, iso: str, approval: str) -> None:
-    d = ctx.last_decision
-    assert d.preset == preset
-    assert d.inject_prompt == prompt
-    assert d.isolation == iso
-    assert d.approval == approval
+@then(parsers.parse('the lifecycle decision chooses "{action}" from "{source}"'))
+def then_lifecycle_decision(ctx: BddCtx, action: str, source: str) -> None:
+    assert ctx.last_outcome is not None
+    assert ctx.last_outcome.action == action
+    assert ctx.last_outcome.source == source
 
 
-@then(parsers.parse('the routed decision selects approval "{approval}"'))
-def then_routed_approval(ctx: BddCtx, approval: str) -> None:
-    assert ctx.last_decision.approval == approval
+@when(parsers.parse('an external_untrusted event "{title}" is checked by the trust redline'))
+def when_trust_redline(ctx: BddCtx, title: str) -> None:
+    ctx.last_redline = check_trust_redline(title=title, trust=TrustLevel.LOW)
 
 
-@when(parsers.parse('a human overrides card "{card_id}" to preset "{preset}" with comment "{comment}"'))
-def when_human_override(ctx: BddCtx, card_id: str, preset: str, comment: str) -> None:
-    ctx.store.approve_card(card_id=card_id, preset=preset, comment=comment)
-
-
-@then(parsers.parse('card "{card_id}" uses preset "{preset}"'))
-def then_card_uses_preset(ctx: BddCtx, card_id: str, preset: str) -> None:
-    card = ctx.store.get_card(card_id)
-    assert card is not None
-    assert card.preset == preset
-
-
-@then(parsers.parse('decision_overrides records the override from "{old_p}" to "{new_p}"'))
-def then_override_recorded(ctx: BddCtx, old_p: str, new_p: str) -> None:
-    overrides = ctx.store.list_overrides()
-    assert any(old_p in o["changes"] and new_p in o["changes"] for o in overrides)
+@then("the trust redline blocks auto-start")
+def then_trust_redline_blocks(ctx: BddCtx) -> None:
+    assert ctx.last_redline is not None
 
 
 @when(parsers.parse('a human appends high-trust constraint "{text}" to card "{card_id}"'))
 def when_human_constraint(ctx: BddCtx, text: str, card_id: str) -> None:
-    ctx.store.append_timeline(
-        card_id=card_id, kind="human", actor="You", text=text, trust=TrustLevel.HIGH
-    )
+    ctx.store.append_timeline(card_id=card_id, kind="human", actor="You", text=text, trust=TrustLevel.HIGH)
 
 
 @when(parsers.parse('an external_untrusted comment "{text}" arrives for card "{card_id}"'))
 def when_untrusted_comment(ctx: BddCtx, text: str, card_id: str) -> None:
-    ctx.store.append_timeline(
-        card_id=card_id, kind="external", actor="Slack", text=text, trust=TrustLevel.LOW
-    )
+    ctx.store.append_timeline(card_id=card_id, kind="external", actor="Slack", text=text, trust=TrustLevel.LOW)
 
 
 @then(
@@ -344,48 +285,30 @@ def then_trust_preserved(ctx: BddCtx, card_id: str) -> None:
     assert low and low[0].trust == TrustLevel.LOW
 
 
-@when(parsers.parse('a running card "{card_id}" declares active path "{path}"'))
-def when_declare_path(ctx: BddCtx, card_id: str, path: str) -> None:
-    if ctx.store.get_card(card_id) is None:
-        ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING)
-    ctx.last_overlaps = ctx.store.declare_active_paths(card_id, [path])
-
-
-@then(parsers.parse('overlap conflict is detected between "{c1}" and "{c2}" on "{path}"'))
-def then_overlap_detected(ctx: BddCtx, c1: str, c2: str, path: str) -> None:
-    assert any(
-        {o["card_a"], o["card_b"]} == {c1, c2} and path in o["paths"]
-        for o in ctx.last_overlaps
-    )
-
-
-@when(parsers.parse('a human resolves overlap on "{card_id}" by pausing "{other_id}"'))
-def when_resolve_overlap(ctx: BddCtx, card_id: str, other_id: str) -> None:
-    ctx.store.resolve_overlap(card_id=card_id, other_card_id=other_id, pause_other=True)
-
-
 @when(parsers.parse('a running card "{card_id}" fails attempt 1 with exit code {code:d} and stderr "{stderr}"'))
 def when_attempt_fails(ctx: BddCtx, card_id: str, code: int, stderr: str) -> None:
     ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING, preset="standard")
-    ctx.store.record_attempt_failure(card_id, exit_code=code, stderr_tail=stderr, diff_stat="src/auth/jwt_claims.go | 4 ++--")
+    ctx.store.record_attempt_failure(
+        card_id, exit_code=code, stderr_tail=stderr, diff_stat="src/auth/jwt_claims.go | 4 ++--"
+    )
 
 
 @when(
     parsers.parse(
-        'a human respawns "{card_id}" upgrading preset to "{new_preset}" with default ovnfs preservation and note "{note}"'
+        'a human respawns "{card_id}" upgrading preset to "{new_preset}" with default workspace preservation and note "{note}"'
     )
 )
 def when_human_respawn(ctx: BddCtx, card_id: str, new_preset: str, note: str) -> None:
-    ctx.last_handoff = build_attempt_handoff(
-        ctx.store, card_id=card_id, new_preset=new_preset, reset_ovnfs=False, human_note=note
+    ctx.last_handoff = build_handoff_brief(
+        ctx.store, card_id=card_id, new_preset=new_preset, reset_workspace=False, human_note=note
     )
-    ctx.store.respawn_card(card_id=card_id, new_preset=new_preset, reset_ovnfs=False, handoff=ctx.last_handoff)
+    ctx.store.respawn_card(card_id=card_id, new_preset=new_preset, reset_workspace=False, handoff=ctx.last_handoff)
 
 
-@then(parsers.parse('the respawn handoff brief preserves ovnfs and upgrades preset to "{preset}"'))
+@then(parsers.parse('the respawn handoff brief preserves workspace and upgrades preset to "{preset}"'))
 def then_handoff_preserves(ctx: BddCtx, preset: str) -> None:
     assert ctx.last_handoff is not None
-    assert ctx.last_handoff.preserve_ovnfs is True
+    assert ctx.last_handoff.preserve_workspace is True
     assert ctx.last_handoff.new_preset == preset
 
 
@@ -393,17 +316,6 @@ def then_handoff_preserves(ctx: BddCtx, preset: str) -> None:
 def then_handoff_contains(ctx: BddCtx, s1: str, s2: str) -> None:
     text = ctx.last_handoff.render_prompt()
     assert s1 in text and s2 in text
-
-
-@when(parsers.parse('a running card "{card_id}" is approved at commit_sha "{sha}"'))
-def when_approved_sha(ctx: BddCtx, card_id: str, sha: str) -> None:
-    ctx.store.create_card(card_id=card_id, title=f"Card {card_id}", status=CardStatus.RUNNING)
-    ctx.store.bind_approval_sha(card_id, sha)
-
-
-@then(parsers.parse('verifying approval at commit_sha "{sha}" succeeds'))
-def then_verify_sha_ok(ctx: BddCtx, sha: str) -> None:
-    assert ctx.store.verify_approval_sha("HUG-109", sha) is True
 
 
 @when(parsers.parse('a running card "{card_id}" has an in-flight headless worker'))
@@ -467,14 +379,7 @@ def then_tern_resume_models(ctx: BddCtx, card_id: str, preset: str, fake_tern: F
     ]
 
 
-@then(parsers.parse('verifying approval at commit_sha "{sha}" fails due to head drift'))
-def then_verify_sha_fail(ctx: BddCtx, sha: str) -> None:
-    assert ctx.store.verify_approval_sha("HUG-109", sha) is False
-
-
 class _AskingAdapter(MockAdapter):
-    """Asks for a decision on the first turn and records every prompt it receives."""
-
     def __init__(self, store: BoardStore, question: str) -> None:
         super().__init__()
         self.store = store

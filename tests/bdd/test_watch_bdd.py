@@ -17,7 +17,7 @@ class WatchContext:
         self.previous: dict[str, dict[str, Any]] = {}
         self.current: dict[str, dict[str, Any]] = {}
         self.card_filter: set[str] = set()
-        self.target_states: set[str] = {"needs_review", "blocked", "failed", "done", "resolving_conflict"}
+        self.target_states: set[str] = {"needs_review", "blocked", "done", "resolving_conflict"}
         self.transitions: list[dict[str, Any]] = []
 
 

@@ -1,42 +1,47 @@
-"""Background WorkerRunner with pluggable workspaces, full log persistence, Block/Resume, and Takeover."""
+"""Background WorkerRunner with pluggable workspaces, full log persistence, Review child-cards, and LifecycleDecider."""
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 from hugin.adapters import (
     HarnessAdapter,
     WorkerRunResult,
-    build_attempt_handoff,
+    build_handoff_brief,
     classify_provider_error,
 )
 from hugin.config import RuntimeSettings, load_prompt_text, load_settings
+from hugin.decision import DecisionClient, LifecycleDecider
 from hugin.merge import (
-    ConflictHandoff,
     MergeQueue,
+    build_conflict_handoff,
     escalation_question,
     next_preset,
     resolution_prompt,
     reviewed_head_drift,
 )
 from hugin.models import (
+    CARD_ID_ENV,
     MERGE_RESOLVE_ATTEMPTS,
     MERGE_STATUSES,
     UPSTREAM_SLICE_SUMMARY_CHARS,
     UPSTREAM_SLICE_TOTAL_CHARS,
     WORKER_STATUSES,
-    AttemptHandoff,
     Card,
     CardStatus,
+    HandoffBrief,
     MergeConflict,
+    Priority,
     TrustLevel,
 )
 from hugin.notifications import notify_human
-from hugin.review import GateResult, ReviewGate, fix_prompt, git_patch
+from hugin.report import diff_footprint
 from hugin.sessions import SessionBackend, default_backends, shell_command
 from hugin.store import BoardStore
 from hugin.workspaces import OvnfsManager, WorkspaceManager
@@ -49,17 +54,8 @@ TAKEOVER_BLOCK_REASON = "Taken over in an interactive session; unblock to hand i
 TRANSIENT_BACKOFF_SECONDS = (60.0, 120.0, 240.0)
 
 
-@dataclass(frozen=True, slots=True)
-class _GatedTurn:
-    result: GateResult
-    # The worker had already recorded its evidence and moved the card to Needs Review.
-    held: bool
-    retry: bool
-    summary: str
-
-
 class WorkerRunner:
-    """Runs workers asynchronously, persists full outputs, and manages Block/Resume/Takeover."""
+    """Runs workers asynchronously, persists full outputs, manages Review child-cards, Merge Queue, and Takeover."""
 
     def __init__(
         self,
@@ -74,6 +70,7 @@ class WorkerRunner:
         settings: RuntimeSettings | None = None,
         on_update: Callable[[str | None], None] | None = None,
         backends: Sequence[SessionBackend] | None = None,
+        decision_client: DecisionClient | None = None,
     ) -> None:
         self.store = store
         self.adapter = adapter
@@ -85,9 +82,12 @@ class WorkerRunner:
         self.logs_dir = logs_dir or DEFAULT_LOGS_DIR
         self.on_update = on_update
         self.backends = list(backends) if backends is not None else default_backends(adapter, self.settings)
-        self.gate = ReviewGate(adapter, self.settings, config_dir)
+        self.decider = LifecycleDecider(
+            decision_settings=self.settings.decision,
+            review_settings=self.settings.review,
+            client=decision_client,
+        )
         self._lock = threading.Lock()
-        # One thread and cancel flag per run; setting the flag voids the run at any stage.
         self._active_runs: dict[str, tuple[threading.Thread, threading.Event]] = {}
         self._cancel_reasons: dict[str, str] = {}
         self._merges = MergeQueue(self._process_merge)
@@ -118,7 +118,7 @@ class WorkerRunner:
         self,
         card: Card,
         *,
-        handoff: AttemptHandoff | None,
+        handoff: HandoffBrief | None,
         provider: str,
         cwd: Path,
         resume_note: str = "",
@@ -133,7 +133,7 @@ class WorkerRunner:
             parts.append(soft_prompt)
         merge_policy = (
             "EPHEMERAL (never merged back to main repo; focus on findings/report)"
-            if card.isolation == "ovnfs_ephemeral"
+            if card.isolation == "ephemeral"
             else "MERGEABLE (changes may be reviewed and merged)"
         )
         parts.append(
@@ -209,7 +209,7 @@ class WorkerRunner:
         if card.merge_attempt < MERGE_RESOLVE_ATTEMPTS:
             return prompt
         runs = self.store.list_worker_runs(card.id)
-        brief = ConflictHandoff(
+        brief = build_conflict_handoff(
             card=card,
             others=self._other_cards(card),
             old_preset=str(runs[-1]["preset"]) if runs else card.preset,
@@ -218,17 +218,67 @@ class WorkerRunner:
         return f"{prompt}\n\n{brief.render_prompt()}"
 
     def _other_cards(self, card: Card) -> list[Card]:
-        """Cards whose merges put the conflicting content into the main folder."""
         ids = self.store.merged_by(
             str(self._card_base_dir(card).resolve()), [c.path for c in card.merge_conflicts]
         )
         return [other for cid in ids if cid != card.id and (other := self.store.get_card(cid)) is not None]
 
+    def spawn_review_child(
+        self,
+        parent_id: str,
+        *,
+        model: str | None = None,
+        reason: str = "",
+        origin: str = "user_direct",
+    ) -> Card:
+        """Create and dispatch an independent read-only Review child card using explicit --model."""
+        parent = self.store.get_card(parent_id)
+        if parent is None:
+            raise ValueError(f"card {parent_id} not found")
+        if parent.status != CardStatus.NEEDS_REVIEW:
+            raise ValueError(f"card {parent_id} is not ready for review")
+        review = self.settings.review
+        if review.mode == "off":
+            raise ValueError("review.mode is off")
+        chosen_model = model or review.primary_model
+        commit = parent.evidence.commit_sha if parent.evidence is not None else ""
+        checkout = parent.active_checkout_path or parent.workspace_dir
+        source = " | ".join(
+            part
+            for part in (
+                f"branch: {parent.title}",
+                f"commit: {commit}" if commit else "",
+                f"checkout: {checkout}" if checkout else "",
+            )
+            if part
+        )
+        desc = f"Read-only review child of {parent.id}. Review the parent branch/PR/commit/checkout. {source}"
+        if reason:
+            desc += f"\nTrigger: {reason}"
+        child = self.store.create_card(
+            title=f"Deep review: {parent.title}",
+            description=desc,
+            workspace_dir=checkout,
+            project_id=parent.project_id,
+            project_prefix=parent.project_prefix,
+            priority=Priority.DEEP,
+            status=CardStatus.RUNNING,
+            parent_id=parent.id,
+            preset=parent.preset,
+            model_override=chosen_model,
+            inject_prompt=review.playbook,
+            isolation="ephemeral",
+            origin=origin,
+            trust=TrustLevel.HIGH if origin == "user_direct" else TrustLevel.MEDIUM,
+        )
+        self.dispatch(child.id)
+        return child
+
     def is_mergeable(self, card: Card) -> bool:
         """Whether the card holds changes in a checkout the Merge Queue can apply."""
         return (
             card.status == CardStatus.NEEDS_REVIEW
-            and card.isolation == "ovnfs_mergeable"
+            and card.isolation == "mergeable"
             and bool(card.active_checkout_path)
             and self.workspaces.ovnfs_for(card.active_provider) is not None
         )
@@ -253,7 +303,6 @@ class WorkerRunner:
         return card
 
     def _head_drift(self, card: Card, ovnfs: OvnfsManager) -> str:
-        """The reviewed-SHA lock: non-empty when the checkout moved past the commit in the evidence."""
         if card.evidence is None:
             return ""
         return reviewed_head_drift(
@@ -266,7 +315,6 @@ class WorkerRunner:
         self._merges.put(str(self._card_base_dir(card).resolve()), card.id)
 
     def _process_merge(self, card_id: str) -> None:
-        """Queue consumer: apply a Merging card, or start the next resolution turn of a failed one."""
         try:
             card = self.store.get_card(card_id)
             if card is None:
@@ -291,7 +339,6 @@ class WorkerRunner:
 
     def _apply_merge(self, card: Card, ovnfs: OvnfsManager) -> None:
         base_dir = self._card_base_dir(card)
-        # Checked again here: the checkout can move while the card waits in the queue.
         if drift := self._head_drift(card, ovnfs):
             self.store.abort_merge(card.id, drift)
             self._notify(f"{card.id} not merged: checkout HEAD moved since review")
@@ -300,20 +347,19 @@ class WorkerRunner:
         if result.ok:
             done = self.store.complete_merge(card.id, base_dir=str(base_dir.resolve()), paths=result.applied)
             if done.status == CardStatus.DONE:
+                self._end_sessions(card.id)
                 ovnfs.remove_checkout(card.id, base_dir)
                 self.store.set_active_workspace(card.id, checkout_path="", provider="")
                 self._notify(f"{card.id} merged and Done")
         elif result.conflicts:
             self._resolve_conflict(card, ovnfs, refused=result.conflicts)
         else:
-            # The tool failed, not the merge: no resolution attempt is spent on it.
             self.store.abort_merge(card.id, f"ovnfs apply failed: {result.detail}")
             self._notify(f"{card.id} merge failed; see its timeline")
 
     def _resolve_conflict(
         self, card: Card, ovnfs: OvnfsManager, *, refused: Sequence[MergeConflict] = ()
     ) -> None:
-        """Pull into the card's own checkout, then wake its worker or, out of attempts, ask the human."""
         base_dir = self._card_base_dir(card)
         pulled = ovnfs.pull_checkout(card.id, base_dir)
         if not pulled.ok and not pulled.conflicts:
@@ -328,8 +374,10 @@ class WorkerRunner:
             self.store.record_merge_failure(card.id, reason, conflicts)
             current = self.store.get_card(card.id) or current
         attempt = current.merge_attempt + 1
-        if attempt > MERGE_RESOLVE_ATTEMPTS:
-            self.store.request_feedback(card.id, escalation_question(current, self._other_cards(current)))
+        others = self._other_cards(current)
+        triage = self.decider.triage_conflict(current, others, attempt=attempt)
+        if triage.action == "ask_human":
+            self.store.request_feedback(card.id, escalation_question(current, others))
             self._notify(f"{card.id} needs your decision")
             return
         preset = current.preset
@@ -342,7 +390,6 @@ class WorkerRunner:
             self.dispatch(card.id, resume=True)
 
     def _judge_resolution(self, card: Card, res: WorkerRunResult, unresolved: list[str]) -> bool:
-        """Gate a finished resolution turn: clean exit, passing evidence, and no sticky decision ack hold."""
         evidence = card.evidence
         if res.exit_code == 0 and evidence is not None and evidence.exit_code == 0:
             if card.decision_ack_required:
@@ -363,18 +410,47 @@ class WorkerRunner:
         self.store.record_merge_failure(card.id, reason)
         return False
 
+    def _run_check_cmd(self, card: Card, *, cwd: Path, log_prefix: Path, cancel: threading.Event) -> tuple[int, str]:
+        cmd = self.settings.review.check_cmd
+        if not cmd:
+            return 0, ""
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=cwd,
+            text=True,
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env={**os.environ, CARD_ID_ENV: card.id},
+        )
+        while True:
+            try:
+                output, _ = proc.communicate(timeout=self.settings.session_poll_seconds)
+                log_path = Path(f"{log_prefix}.check.log")
+                log_path.write_text(output, encoding="utf-8")
+                if proc.returncode != 0:
+                    tail = "\n".join(output.strip().splitlines()[-self.settings.stderr_tail_lines :])
+                    report = f"Check `{cmd}` exited {proc.returncode} (log: {log_path})\n```\n{tail}\n```"
+                    return proc.returncode, report
+                return 0, ""
+            except subprocess.TimeoutExpired:
+                if cancel.is_set():
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
     def stop_worker(self, card_id: str) -> bool:
-        """Cancel the card's in-flight run and end its worker session."""
         with self._lock:
             self._cancel_run_locked(card_id)
         return self._end_sessions(card_id)
 
     def enforce_worker_timeouts(self) -> int:
-        """Block running cards whose latest active worker run exceeded the wall-clock limit."""
         limit = self.settings.worker_timeout_seconds
         if limit <= 0:
             return 0
-
         timed_out = 0
         now = self.store.clock.now()
         for card in self.store.list_cards(include_archived=False):
@@ -391,11 +467,7 @@ class WorkerRunner:
             elapsed = max(0.0, now - float(latest["started_at"]))
             if elapsed < limit:
                 continue
-
-            reason = (
-                f"Worker circuit breaker timed out: elapsed={elapsed:.1f}s, "
-                f"limit={limit:.1f}s"
-            )
+            reason = f"Worker circuit breaker timed out: elapsed={elapsed:.1f}s, limit={limit:.1f}s"
             with self._lock:
                 current = self.store.get_card(card.id)
                 if current is None or current.status != CardStatus.RUNNING:
@@ -410,18 +482,15 @@ class WorkerRunner:
         return timed_out
 
     def _cancel_run_locked(self, card_id: str, reason: str = "stopped") -> None:
-        """Void the card's in-flight run (caller holds `_lock`)."""
         self._cancel_reasons[card_id] = reason
         run = self._active_runs.get(card_id)
         if run is not None:
             run[1].set()
 
     def _end_sessions(self, card_id: str) -> bool:
-        stopped = [backend.stop(card_id) for backend in (*self.backends, self.gate.backend)]
-        return any(stopped)
+        return any([backend.stop(card_id) for backend in self.backends])
 
     def _stop_after(self, card_id: str, transition: Callable[[], Card]) -> Card:
-        """Apply a human status change before signalling the worker, so no scheduler tick can restart it."""
         with self._lock:
             card = transition()
             self._cancel_run_locked(card_id)
@@ -432,36 +501,34 @@ class WorkerRunner:
         self,
         card_id: str,
         *,
-        reset_ovnfs: bool = False,
-        handoff: AttemptHandoff | None = None,
+        reset_workspace: bool = False,
+        handoff: HandoffBrief | None = None,
         resume: bool = False,
         resume_note: str = "",
+        retries_used: int = 0,
     ) -> bool:
-        """Start a worker thread for a card awaiting a turn; returns False when nothing was started."""
         with self._lock:
-            return self._dispatch_locked(card_id, reset_ovnfs, handoff, resume, resume_note)
+            return self._dispatch_locked(card_id, reset_workspace, handoff, resume, resume_note, retries_used)
 
     def _dispatch_locked(
         self,
         card_id: str,
-        reset_ovnfs: bool,
-        handoff: AttemptHandoff | None,
+        reset_workspace: bool,
+        handoff: HandoffBrief | None,
         resume: bool,
         resume_note: str,
-        fix: str = "",
+        retries_used: int = 0,
     ) -> bool:
         existing = self._active_runs.get(card_id)
-        # A cancelled run that is still winding down never blocks its replacement.
         if existing is not None and existing[0].is_alive() and not existing[1].is_set():
             return False
-        # Read under the lock: a hold applied after the caller last looked must win.
         card = self.store.get_card(card_id)
         if card is None or card.status not in WORKER_STATUSES:
             return False
         cancel = threading.Event()
         t = threading.Thread(
             target=self._run_worker,
-            args=(card_id, cancel, reset_ovnfs, handoff, resume, resume_note, fix),
+            args=(card_id, cancel, reset_workspace, handoff, resume, resume_note, retries_used),
             daemon=True,
             name=f"hugin-worker-{card_id}",
         )
@@ -475,21 +542,36 @@ class WorkerRunner:
         if run is not None:
             run[0].join(timeout=timeout)
 
+    def _auto_review_reason(self, card: Card, fallback_diff: str) -> str:
+        if card.status != CardStatus.NEEDS_REVIEW:
+            return ""
+        diff_stat = card.last_diff_stat or fallback_diff
+        fp = diff_footprint(diff_stat)
+        decision = self.decider.should_spawn_review(
+            card,
+            diff_lines=int(fp["total_add"]) + int(fp["total_del"]),
+            diff_files=int(fp["files_changed"]),
+            diff_stat=diff_stat,
+        )
+        return f"{decision.source}: {decision.reason}" if decision.action == "spawn_review" else ""
+
     def _run_worker(
         self,
         card_id: str,
         cancel: threading.Event,
-        reset_ovnfs: bool,
-        handoff: AttemptHandoff | None,
+        reset_workspace: bool,
+        handoff: HandoffBrief | None,
         resume: bool,
         resume_note: str,
-        fix: str,
+        retries_used: int = 0,
     ) -> None:
         attempt_id: str | None = None
-        # Set when the turn leaves a merge for the queue to continue.
         follow_up: Card | None = None
-        # Set when the review gate sends the findings back to the worker.
-        next_fix = ""
+        auto_review_reason = ""
+        close_done_session = False
+        escalate_preset: str | None = None
+        escalate_expected_version: int | None = None
+        escalate_retries_used = retries_used
         resolving = False
         try:
             card = self.store.get_card(card_id)
@@ -498,41 +580,39 @@ class WorkerRunner:
             base_dir = self._card_base_dir(card)
             resolving = card.status == CardStatus.RESOLVING_CONFLICT
             if resolving:
-                # Conflicts were pulled into this checkout: never replace or fall back from it.
                 if not Path(card.active_checkout_path).is_dir():
                     raise RuntimeError(f"checkout {card.active_checkout_path!r} is gone")
                 cwd, provider, fallback_note = Path(card.active_checkout_path), card.active_provider, ""
                 resume = True
             elif self.adapter.name == "mock":
-                cwd = base_dir
-                provider = "mock"
-                fallback_note = ""
+                cwd, provider, fallback_note = base_dir, "mock", ""
             else:
                 resolved = self.workspaces.ensure_workspace(
                     base_dir=base_dir,
                     card_id=card_id,
                     isolation=card.isolation,
-                    reset=reset_ovnfs,
-                    require_isolated=card.origin == "agent_derived" and card.isolation == "ovnfs_ephemeral",
+                    reset=reset_workspace,
+                    require_isolated=card.origin == "agent_derived" and card.isolation == "ephemeral",
                 )
-                cwd = resolved.path
-                provider = resolved.provider
-                fallback_note = resolved.fallback_note
+                cwd, provider, fallback_note = resolved.path, resolved.provider, resolved.fallback_note
 
             backend = next(b for b in self.backends if b.can_start())
             self.store.set_active_workspace(card_id, checkout_path=str(cwd), provider=provider)
-            prompt = fix or self._build_prompt(
+            prompt = self._build_prompt(
                 card,
                 handoff=handoff,
                 provider=provider,
                 cwd=cwd,
                 resume_note=resume_note if resume else "",
             )
-            start_msg = f"Started {'resumed ' if resume else ''}{backend.name} turn (preset={card.preset}, provider={provider}, cwd={cwd})."
+            model_label = card.model_override or card.preset
+            start_msg = (
+                f"Started {'resumed ' if resume else ''}{backend.name} turn "
+                f"(model={model_label}, provider={provider}, cwd={cwd})."
+            )
             if fallback_note:
                 start_msg += f" [Fallback: {fallback_note}]"
             with self._lock:
-                # Atomic with every hold: once cancelled, no new turn may be recorded as started.
                 if cancel.is_set():
                     return
                 attempt_id = self.store.start_worker_run(
@@ -549,10 +629,10 @@ class WorkerRunner:
                     text=start_msg,
                     trust=TrustLevel.MEDIUM,
                 )
-            self._notify(f"{card_id} worker started ({card.preset} · {provider})")
+            self._notify(f"{card_id} worker started ({model_label} · {provider})")
 
             res: WorkerRunResult | None = None
-            retry_count = 0
+            retry_count = retries_used
             while True:
                 try:
                     res = backend.start(
@@ -565,13 +645,13 @@ class WorkerRunner:
                         on_pid=partial(self.store.update_worker_run_pid, attempt_id),
                     )
                     if res.provider_error.kind == "unknown":
-                        provider_error = classify_provider_error(
+                        pe = classify_provider_error(
                             f"{res.summary}\n{res.full_stdout}\n{res.full_stderr}\n{res.stderr_tail}"
                         )
-                        if provider_error.kind != "unknown":
-                            res.provider_error = provider_error
+                        if pe.kind != "unknown":
+                            res.provider_error = pe
                 except Exception as exc:
-                    provider_error = classify_provider_error(str(exc))
+                    pe = classify_provider_error(str(exc))
                     res = WorkerRunResult(
                         exit_code=1,
                         commit_sha="non-git",
@@ -580,46 +660,64 @@ class WorkerRunner:
                         stderr_tail=str(exc),
                         full_stdout="",
                         full_stderr=str(exc),
-                        provider_error=provider_error,
+                        provider_error=pe,
                     )
 
-                if not res.provider_error.retryable or retry_count >= len(TRANSIENT_BACKOFF_SECONDS):
+                if res.exit_code == 0:
                     break
-
-                delay = TRANSIENT_BACKOFF_SECONDS[retry_count]
-                retry_count += 1
-                with self._lock:
-                    self.store.append_timeline(
-                        card_id,
-                        kind="ai",
-                        actor=f"{self.adapter.name} Worker",
-                        text=(
-                            f"Transient provider error ({res.provider_error.code}); "
-                            f"retry {retry_count}/{len(TRANSIENT_BACKOFF_SECONDS)} in {int(delay)}s"
-                        ),
-                        trust=TrustLevel.MEDIUM,
-                    )
-                if cancel.wait(delay):
-                    return
+                recovery = self.decider.classify_failure(
+                    card,
+                    exit_code=res.exit_code,
+                    stderr_tail=res.stderr_tail or res.summary,
+                    provider_kind=res.provider_error.kind,
+                    provider_retryable=res.provider_error.retryable,
+                    retries_used=retry_count,
+                    max_retries=len(TRANSIENT_BACKOFF_SECONDS),
+                )
+                if recovery.action == "retry_same" and retry_count < len(TRANSIENT_BACKOFF_SECONDS):
+                    delay = TRANSIENT_BACKOFF_SECONDS[retry_count]
+                    retry_count += 1
+                    with self._lock:
+                        self.store.append_timeline(
+                            card_id,
+                            kind="ai",
+                            actor=f"{self.adapter.name} Worker",
+                            text=f"Retrying ({recovery.reason}); retry {retry_count}/{len(TRANSIENT_BACKOFF_SECONDS)} in {int(delay)}s",
+                            trust=TrustLevel.MEDIUM,
+                        )
+                    if cancel.wait(delay):
+                        return
+                    continue
+                if recovery.action == "escalate_preset" and not resolving:
+                    stronger = next_preset(card.preset, self.settings.preset_escalation)
+                    if stronger != card.preset:
+                        escalate_preset = stronger
+                        escalate_retries_used = retry_count + 1
+                break
 
             if res is None:
                 return
             out_path, err_path = self._persist_logs(card_id, attempt_id, res.full_stdout, res.full_stderr)
             ovnfs = self.workspaces.ovnfs_for(provider) if resolving else None
             unresolved = ovnfs.list_conflict_files(cwd) if ovnfs else []
-            gated = (
-                self._gate_turn(
-                    card_id,
-                    cwd=cwd,
-                    provider=provider,
-                    log_prefix=self.logs_dir / card_id / attempt_id,
-                    cancel=cancel,
-                )
-                if res.exit_code == 0 and not resolving
-                else None
-            )
+            held_for_check = False
+            check_exit, check_report = 0, ""
+            if (
+                res.exit_code == 0
+                and not resolving
+                and card.isolation != "ephemeral"
+                and self.settings.review.check_cmd
+            ):
+                with self._lock:
+                    cur_before_check = self.store.get_card(card_id)
+                    if not cancel.is_set() and cur_before_check is not None and cur_before_check.status == CardStatus.NEEDS_REVIEW:
+                        self.store.hold_for_check(card_id)
+                        held_for_check = True
+                if not cancel.is_set():
+                    check_exit, check_report = self._run_check_cmd(
+                        card, cwd=cwd, log_prefix=self.logs_dir / card_id / attempt_id, cancel=cancel
+                    )
 
-            # Checked and applied atomically so a late result never overwrites a stop or a human hold.
             with self._lock:
                 if cancel.is_set():
                     outcome = self._cancel_reasons.pop(card_id, "stopped")
@@ -639,48 +737,50 @@ class WorkerRunner:
                         outcome, toast = "resolved", f"{card_id} conflict resolved; merging"
                     else:
                         outcome, toast = "resolution_failed", f"{card_id} conflict resolution failed"
-                elif gated is not None and current.status == CardStatus.RUNNING:
-                    self.store.set_output_path(card_id, out_path)
-                    report = "\n\n".join(p for p in (gated.result.report, gated.summary) if p)
-                    if gated.retry:
-                        current = self.store.begin_review_round(card_id, report)
-                        rounds = self.settings.review.rounds
-                        next_fix = fix_prompt(current, report, rounds)
-                        outcome = "review_fix"
-                        toast = f"{card_id} review gate failed; fix round {current.review_round}/{rounds}"
-                    else:
-                        if not gated.held:
-                            self.store.mark_needs_review(
-                                card_id=card_id,
-                                commit_sha=res.commit_sha,
-                                test_cmd=res.test_cmd,
-                                summary=res.summary,
-                                output_path=out_path,
-                                diff_stat=res.diff_stat,
-                            )
-                        settled = self.store.settle_review(
-                            card_id,
-                            report,
-                            check_cmd=self.settings.review.check_cmd,
-                            check_exit=gated.result.check_exit,
-                        )
-                        self._notify_human(settled)
-                        outcome, toast = "needs_review", f"{card_id} review gate {gated.result.verdict}"
                 elif current.status != CardStatus.RUNNING and not current.awaiting_decision:
-                    # Settled during the turn (e.g. MCP evidence): that verdict stands.
                     self.store.set_output_path(card_id, out_path)
+                    if check_exit != 0:
+                        current = self.store.mark_check_failed(
+                            card_id,
+                            check_cmd=self.settings.review.check_cmd,
+                            check_exit=check_exit,
+                            report=check_report,
+                        )
+                    elif current.status == CardStatus.NEEDS_REVIEW:
+                        auto_review_reason = self._auto_review_reason(current, res.diff_stat)
+                    elif current.status == CardStatus.DONE:
+                        close_done_session = True
                     outcome = current.status.value
                     toast = f"{card_id} report saved ({outcome})"
                 elif res.exit_code == 0:
-                    ephemeral = card.isolation == "ovnfs_ephemeral"
-                    reviewed = self.store.mark_needs_review(
-                        card_id=card_id,
-                        commit_sha="ephemeral-no-merge" if ephemeral else res.commit_sha,
-                        test_cmd=res.test_cmd,
-                        summary=res.summary,
-                        output_path=out_path,
-                        diff_stat="" if ephemeral else res.diff_stat,
-                    )
+                    ephemeral = card.isolation == "ephemeral"
+                    if held_for_check and check_exit == 0:
+                        reviewed = self.store.mark_needs_review(
+                            card_id=card_id,
+                            commit_sha=res.commit_sha,
+                            test_cmd=res.test_cmd,
+                            summary=res.summary,
+                            output_path=out_path,
+                            diff_stat=res.diff_stat,
+                        )
+                    else:
+                        reviewed = self.store.mark_needs_review(
+                            card_id=card_id,
+                            commit_sha="ephemeral-no-merge" if ephemeral else res.commit_sha,
+                            test_cmd=res.test_cmd,
+                            summary=res.summary,
+                            output_path=out_path,
+                            diff_stat="" if ephemeral else res.diff_stat,
+                        )
+                    if check_exit != 0:
+                        reviewed = self.store.mark_check_failed(
+                            card_id,
+                            check_cmd=self.settings.review.check_cmd,
+                            check_exit=check_exit,
+                            report=check_report,
+                        )
+                    else:
+                        auto_review_reason = self._auto_review_reason(reviewed, res.diff_stat)
                     if reviewed.awaiting_decision:
                         outcome, toast = "awaiting_decision", f"{card_id} needs your decision"
                     else:
@@ -693,12 +793,13 @@ class WorkerRunner:
                         stderr_tail=res.stderr_tail or res.summary,
                         diff_stat=res.diff_stat,
                         output_path=out_path,
-                        mark_failed=True,
+                        mark_blocked=True,
                     )
-                    failed = self.store.get_card(card_id)
-                    if failed is not None:
-                        self._notify_human(failed)
-                    outcome, toast = "failed", f"{card_id} failed (exit={res.exit_code}); ready for Respawn"
+                    blocked = self.store.get_card(card_id)
+                    if blocked is not None:
+                        escalate_expected_version = blocked.version
+                        self._notify_human(blocked)
+                    outcome, toast = "blocked_failed", f"{card_id} failed (exit={res.exit_code}); ready for Respawn"
                 self.store.finish_worker_run(
                     attempt_id,
                     exit_code=res.exit_code,
@@ -716,7 +817,7 @@ class WorkerRunner:
                         self.store.record_merge_failure(card_id, f"Resolution worker error: {exc}")
                         follow_up = failed
                     else:
-                        self.store.record_attempt_failure(card_id, exit_code=1, stderr_tail=str(exc), mark_failed=True)
+                        self.store.record_attempt_failure(card_id, exit_code=1, stderr_tail=str(exc), mark_blocked=True)
                         failed = self.store.get_card(card_id)
                         if failed is not None:
                             self._notify_human(failed)
@@ -729,56 +830,45 @@ class WorkerRunner:
                 run = self._active_runs.get(card_id)
                 if run is not None and run[0] is threading.current_thread():
                     del self._active_runs[card_id]
-                # Same critical section, so the scheduler cannot slip in a turn without the findings.
-                if next_fix and not cancel.is_set():
-                    self._dispatch_locked(card_id, False, None, True, "", next_fix)
-            # Queued only now, so the next turn is not refused as a duplicate of this one.
+                # Auto-escalate atomically under _lock only if no human touched the card since failure.
+                if escalate_preset and not cancel.is_set() and escalate_expected_version is not None:
+                    latest = self.store.get_card(card_id)
+                    if (
+                        latest is not None
+                        and latest.version == escalate_expected_version
+                        and latest.is_failed_run
+                    ):
+                        brief = build_handoff_brief(
+                            self.store,
+                            card_id=card_id,
+                            new_preset=escalate_preset,
+                            reset_workspace=False,
+                            human_note="Auto-escalated by decision model",
+                        )
+                        self.store.respawn_card(
+                            card_id=card_id,
+                            new_preset=escalate_preset,
+                            reset_workspace=False,
+                            handoff=brief,
+                        )
+                        self._dispatch_locked(
+                            card_id, False, brief, False, "", retries_used=escalate_retries_used
+                        )
+            if close_done_session:
+                self._end_sessions(card_id)
             if follow_up is not None:
                 self._enqueue_merge(follow_up)
-
-    def _gate_turn(
-        self,
-        card_id: str,
-        *,
-        cwd: Path,
-        provider: str,
-        log_prefix: Path,
-        cancel: threading.Event,
-    ) -> _GatedTurn | None:
-        """Run the configured review gate on a clean turn; None when it does not apply."""
-        review = self.settings.review
-        if not review.active:
-            return None
-        with self._lock:
-            card = self.store.get_card(card_id)
-            if cancel.is_set() or card is None or card.isolation == "ovnfs_ephemeral":
-                return None
-            held = card.status == CardStatus.NEEDS_REVIEW
-            if held:
-                # Not mergeable while it is being checked.
-                card = self.store.hold_for_review_gate(card_id)
-            elif card.status != CardStatus.RUNNING:
-                return None
-        base_dir = self._card_base_dir(card)
-        ovnfs = self.workspaces.ovnfs_for(provider)
-        patch = partial(ovnfs.diff_patch, card_id, base_dir) if ovnfs else partial(git_patch, cwd, base_dir)
-        # The worker's turn succeeded: a broken gate goes to the human, not to a failed card.
-        try:
-            result = self.gate.evaluate(card, cwd=cwd, patch=patch, log_prefix=log_prefix, cancel=cancel)
-        except Exception as exc:
-            result = GateResult("inconclusive", f"Review gate error: {exc}")
-        retry = result.verdict == "failed" and card.review_round < review.rounds
-        summary = ""
-        if not retry:
-            try:
-                summary = self.gate.summarize(card, cwd=cwd, patch=patch, log_prefix=log_prefix, cancel=cancel)
-            except Exception as exc:
-                summary = f"Summary pass failed: {exc}"
-        return _GatedTurn(result=result, held=held, retry=retry, summary=summary)
+            if auto_review_reason and not cancel.is_set():
+                try:
+                    child = self.spawn_review_child(
+                        card_id, reason=auto_review_reason, origin="agent_derived"
+                    )
+                    self._notify(f"{card_id} spawned review child {child.id}")
+                except Exception:
+                    pass
 
     def cleanup_ephemeral_if_needed(self, card: Card) -> None:
-        """Remove ephemeral virtual workspace ONLY after the human marks the card Done or Rejected."""
-        if card.isolation != "ovnfs_ephemeral" or not card.active_provider or card.active_provider in ("mock", "direct"):
+        if card.isolation != "ephemeral" or not card.active_provider or card.active_provider in ("mock", "direct"):
             return
         self.workspaces.remove_workspace(
             base_dir=self._card_base_dir(card),
@@ -788,7 +878,6 @@ class WorkerRunner:
         self.store.set_active_workspace(card.id, checkout_path="", provider="")
 
     def complete_card(self, card_id: str, *, note: str = "") -> Card:
-        """Human accepts card as Done (1-click from Needs Review or Force Done) and cleans ephemeral workspace."""
         card = self._stop_after(card_id, lambda: self.store.force_done(card_id, note=note))
         self.cleanup_ephemeral_if_needed(card)
         return card
@@ -800,26 +889,18 @@ class WorkerRunner:
         return card
 
     def block_card(self, card_id: str, *, reason: str) -> Card:
-        """Move card into Blocked with reason and stop its headless worker."""
         card = self._stop_after(card_id, lambda: self.store.block_card(card_id, reason=reason))
         self._notify_human(card)
         return card
 
     def unblock_card(self, card_id: str, *, note: str) -> Card:
-        """Unblock a Blocked card with human input and resume its omp session."""
-        # A worker that asked for a decision may still be finishing its turn.
         self.stop_worker(card_id)
         self.wait_for(card_id)
         card = self.store.unblock_card(card_id, note=note)
-        self.dispatch(card_id, reset_ovnfs=False, resume=True, resume_note=note)
+        self.dispatch(card_id, reset_workspace=False, resume=True, resume_note=note)
         return card
 
     def takeover_card(self, card_id: str) -> dict[str, str]:
-        """Hand the card's harness session to the human.
-
-        A live session is focused as it is and its turn report still lands. Otherwise the card is
-        held in Blocked, its worker is stopped, and the harness session is reopened.
-        """
         live = any(backend.has_live_session(card_id) for backend in self.backends)
         with self._lock:
             card = self.store.get_card(card_id)
@@ -827,9 +908,7 @@ class WorkerRunner:
                 raise ValueError(f"card {card_id} not found")
             run = self._active_runs.get(card_id)
             watched = run is not None and run[0].is_alive() and not run[1].is_set()
-            # A card mid-turn also needs its watcher, or a second worker could be started.
             joined = live and (card.status not in WORKER_STATUSES or watched)
-            # A Blocked card without a reason is still auto-unlocked by its dependency.
             unreasoned = card.status == CardStatus.BLOCKED and not card.blocked_reason
             unheld = card.status in (*WORKER_STATUSES, CardStatus.MERGING)
             if unreasoned or (unheld and not joined):
@@ -858,12 +937,12 @@ class WorkerRunner:
         card_id: str,
         *,
         new_preset: str | None = None,
-        reset_ovnfs: bool = False,
+        reset_workspace: bool = False,
         note: str = "",
-    ) -> AttemptHandoff:
+    ) -> HandoffBrief:
         self.stop_worker(card_id)
         card = self.store.get_card(card_id)
-        if card is not None and reset_ovnfs and card.active_provider and self.adapter.name != "mock":
+        if card is not None and reset_workspace and card.active_provider and self.adapter.name != "mock":
             prev_diff = self.workspaces.diff_stat(
                 base_dir=self._card_base_dir(card),
                 card_id=card_id,
@@ -875,23 +954,22 @@ class WorkerRunner:
                     exit_code=1,
                     stderr_tail="Reset requested by human",
                     diff_stat=prev_diff,
-                    mark_failed=False,
+                    mark_blocked=False,
                 )
-        handoff = build_attempt_handoff(
+        handoff = build_handoff_brief(
             self.store,
             card_id=card_id,
             new_preset=new_preset,
-            reset_ovnfs=reset_ovnfs,
+            reset_workspace=reset_workspace,
             human_note=note,
         )
         self.store.respawn_card(
-            card_id=card_id, new_preset=new_preset, reset_ovnfs=reset_ovnfs, handoff=handoff
+            card_id=card_id, new_preset=new_preset, reset_workspace=reset_workspace, handoff=handoff
         )
-        self.dispatch(card_id, reset_ovnfs=reset_ovnfs, handoff=handoff)
+        self.dispatch(card_id, reset_workspace=reset_workspace, handoff=handoff)
         return handoff
 
     def dispatch_unclaimed_running_cards(self) -> int:
-        """Enforce per-run timeouts, then pick up cards set to running externally."""
         self.enforce_worker_timeouts()
         return sum(
             self.dispatch(card.id)

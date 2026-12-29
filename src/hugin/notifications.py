@@ -11,7 +11,6 @@ from hugin.models import Card, CardStatus
 _NOTIFY_STATUSES = {
     CardStatus.NEEDS_REVIEW,
     CardStatus.BLOCKED,
-    CardStatus.FAILED,
     CardStatus.RESOLVING_CONFLICT,
 }
 _notified: set[tuple[str, str]] = set()

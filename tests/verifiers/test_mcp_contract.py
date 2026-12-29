@@ -43,7 +43,7 @@ def test_create_card_normalizes_isolation_and_keeps_description(store: BoardStor
     card = _payload(
         _call(store, "board_create_card", {"title": "t", "isolation": "ovnfs", "description": "Only the parser"})
     )["card"]
-    assert card["isolation"] == "ovnfs_mergeable"
+    assert card["isolation"] == "mergeable"
     assert card["description"] == "Only the parser"
     assert card["inject_prompt"] == "prompts/implement.md"
 
@@ -124,7 +124,7 @@ def test_decision_request_cannot_reopen_or_preapprove_a_card(store: BoardStore, 
 
 def test_pending_decision_is_not_completed_by_evidence_or_dependency(store: BoardStore) -> None:
     store.create_card(card_id="HUG-1", title="dep", status=CardStatus.RUNNING)
-    store.create_card(card_id="HUG-2", title="t", status=CardStatus.RUNNING, depends_on_id="HUG-1")
+    store.create_card(card_id="HUG-2", title="t", status=CardStatus.RUNNING, depends_on_ids=["HUG-1"])
     store.request_feedback("HUG-2", "q?")
     store.submit_evidence(card_id="HUG-2", commit_sha="abc", test_cmd="t", exit_code=0, summary="ok")
     store.force_done("HUG-1")

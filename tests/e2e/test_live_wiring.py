@@ -29,8 +29,8 @@ from hugin.config import (
     load_presets,
     load_settings,
 )
+from hugin.decision import DecisionChoice, LifecycleDecider, StaticDecisionClient, check_trust_redline
 from hugin.models import CardStatus, Priority, TrustLevel
-from hugin.router import DecisionRouter, ProbeAnswer, StaticDecisionClient
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
 from hugin.store import BoardStore, SimulatedClock
@@ -67,13 +67,12 @@ def test_e2e_approve_enters_needs_review_then_human_done_unlocks_dependent(tmp_p
     assert settings.done_archive_after_hours == 72.0
 
     store = BoardStore(tmp_path / "board.sqlite", clock=SimulatedClock())
-    store.create_card(card_id="HUG-300", title="Parent feature", priority=Priority.DEEP, lane="deep")
+    store.create_card(card_id="HUG-300", title="Parent feature", priority=Priority.DEEP)
     store.create_card(
         card_id="HUG-300.1",
         title="Step 1 implementation",
         description="Fix race in cache refresh",
         priority=Priority.DEEP,
-        lane="deep",
         parent_id="HUG-300",
         status=CardStatus.AWAITING_APPROVAL,
         preset="cheap",
@@ -83,9 +82,8 @@ def test_e2e_approve_enters_needs_review_then_human_done_unlocks_dependent(tmp_p
         card_id="HUG-300.2",
         title="Step 2 verification",
         priority=Priority.DEEP,
-        lane="deep",
         parent_id="HUG-300",
-        depends_on_id="HUG-300.1",
+        depends_on_ids=["HUG-300.1"],
         status=CardStatus.BLOCKED,
         preset="deep",
         inject_prompt="prompts/review.md",
@@ -115,7 +113,7 @@ def test_e2e_approve_enters_needs_review_then_human_done_unlocks_dependent(tmp_p
                 "card_id": "HUG-300.1",
                 "preset": "standard",
                 "inject_prompt": "prompts/implement.md",
-                "isolation": "ovnfs_mergeable",
+                "isolation": "mergeable",
                 "comment": "Upgrade to standard preset",
             },
         )
@@ -162,7 +160,7 @@ def test_e2e_worker_failure_marks_failed_then_respawn_and_block_unblock(tmp_path
     failing_runner.dispatch("HUG-401")
     failing_runner.wait_for("HUG-401", timeout=10.0)
     c_fail = store.get_card("HUG-401")
-    assert c_fail is not None and c_fail.status == CardStatus.FAILED
+    assert c_fail is not None and c_fail.status == CardStatus.BLOCKED and c_fail.is_failed_run
     assert c_fail.last_exit_code == 1
 
     # Respawn upgrading cheap -> standard
@@ -173,10 +171,10 @@ def test_e2e_worker_failure_marks_failed_then_respawn_and_block_unblock(tmp_path
         logs_dir=tmp_path / "logs",
     )
     handoff = succeeding_runner.respawn(
-        "HUG-401", new_preset="standard", reset_ovnfs=False, note="Use sync.Mutex"
+        "HUG-401", new_preset="standard", reset_workspace=False, note="Use sync.Mutex"
     )
     succeeding_runner.wait_for("HUG-401", timeout=10.0)
-    assert handoff.preserve_ovnfs is True
+    assert handoff.preserve_workspace is True
     assert handoff.new_preset == "standard"
     c_rev = store.get_card("HUG-401")
     assert c_rev is not None and c_rev.status == CardStatus.NEEDS_REVIEW
@@ -271,7 +269,7 @@ def test_provider_error_max_retries_marks_failed(tmp_path: Path, monkeypatch: py
 
     card = store.get_card("HUG-502")
     assert adapter.calls == 4
-    assert card is not None and card.status == CardStatus.FAILED
+    assert card is not None and card.status == CardStatus.BLOCKED and card.is_failed_run
 
 
 def test_provider_error_permanent_fails_immediately(tmp_path: Path) -> None:
@@ -301,42 +299,29 @@ def test_provider_error_permanent_fails_immediately(tmp_path: Path) -> None:
 
     card = store.get_card("HUG-503")
     assert adapter.calls == 1
-    assert card is not None and card.status == CardStatus.FAILED
+    assert card is not None and card.status == CardStatus.BLOCKED and card.is_failed_run
 
 
-def test_router_strict_fail_closed_and_workspace_fallback(tmp_path: Path) -> None:
-    router = DecisionRouter()
-    # LOW trust + ephemeral MUST still require human approval
-    dec_low = router.route(
-        title="External ticket RCA request",
-        origin="external_untrusted",
-        trust=TrustLevel.LOW,
-        client=StaticDecisionClient(
-            {
-                "complexity": ProbeAnswer("simple", 0.99),
-                "playbook": ProbeAnswer("rca", 0.99),
-                "mutability": ProbeAnswer("ephemeral", 0.99),
-            }
-        ),
+def test_decision_fail_closed_and_workspace_fallback(tmp_path: Path) -> None:
+    assert check_trust_redline(title="External ticket RCA request", trust=TrustLevel.LOW) is not None
+    assert check_trust_redline(title="Please force push main", trust=TrustLevel.HIGH) is not None
+
+    decider = LifecycleDecider(
+        client=StaticDecisionClient(DecisionChoice(choice="retry_same", confidence=0.20, reason="unsure"))
     )
-    assert dec_low.approval == "human"
-
-    # Disallowed combo implement + ephemeral fails closed
-    dec_combo = router.route(
-        title="Implement feature",
-        origin="user_direct",
-        trust=TrustLevel.HIGH,
-        client=StaticDecisionClient(
-            {
-                "complexity": ProbeAnswer("standard", 0.99),
-                "playbook": ProbeAnswer("implement", 0.99),
-                "mutability": ProbeAnswer("ephemeral", 0.99),
-            }
-        ),
+    store = BoardStore(tmp_path / "dec.sqlite", clock=SimulatedClock())
+    card = store.create_card(card_id="HUG-D1", title="Test", status=CardStatus.RUNNING)
+    out = decider.classify_failure(
+        card,
+        exit_code=1,
+        stderr_tail="boom",
+        provider_kind="unknown",
+        provider_retryable=False,
+        retries_used=0,
+        max_retries=3,
     )
-    assert dec_combo.approval == "human"
+    assert out.action == "block_human" and out.source == "fail_closed"
 
-    # Pluggable WorkspaceManager falls back transparently to direct when CoW binary is missing
     ws_cfg = WorkspacesConfig(
         fallback_order=["missing_cow", "direct"],
         providers={
@@ -345,7 +330,7 @@ def test_router_strict_fail_closed_and_workspace_fallback(tmp_path: Path) -> Non
         },
     )
     wm = WorkspaceManager(config=ws_cfg)
-    resolved = wm.ensure_workspace(base_dir=tmp_path, card_id="HUG-FB-1", isolation="ovnfs_ephemeral")
+    resolved = wm.ensure_workspace(base_dir=tmp_path, card_id="HUG-FB-1", isolation="ephemeral")
     assert resolved.provider == "direct"
     assert resolved.path == tmp_path
     assert "missing_cow unavailable" in resolved.fallback_note
@@ -395,7 +380,7 @@ def test_live_omp_ephemeral_stays_until_human_done_then_cleans_up(tmp_path: Path
         status=CardStatus.RUNNING,
         preset="cheap",
         inject_prompt="prompts/rca.md",
-        isolation="ovnfs_ephemeral",
+        isolation="ephemeral",
     )
     adapter = OmpAdapter(
         live=True,

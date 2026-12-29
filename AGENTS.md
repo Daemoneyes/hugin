@@ -39,8 +39,8 @@ Run on every commit against isolated temp dirs with a simulated clock (zero host
 - **E3 — Concurrent Edit & Row-Version Safety**: Simultaneous human Dashboard edits + agent updates NEVER lose comments or corrupt card ownership.
 - **E4 — Trust Lattice & Prompt-Injection Gate**: `external_untrusted` (`low`) inputs can NEVER override `user_direct` (`high`) constraints or trigger `auto_execute` on high-risk actions.
 - **E5 — Attention & Interruption Budget**: Normal completions and `Blocked` aging emit 0 P0 alarms; `Blocked` cards dim/demote and are NEVER auto-deleted.
-- **E6 — Harness Swap Parity**: Same BDD scenario through `MockAdapter`, `OmpAdapter`, and `AcpAdapter` produces identical SQLite state transitions.
-- **E7 — Overlap Mechanism Fixtures (`OV-1` / `OV-2` / `OV-3`)**: Verifies 0% false-block on disjoint files in same dir (`OV-1`), automatic `⚡` badge + `<150`-token push on shared file/struct (`OV-2`), and `flag_conflict` queueing (`OV-3`).
+- **E6 — Harness Swap Parity**: Same BDD scenario through `MockAdapter` and `OmpAdapter` produces identical SQLite state transitions.
+- **E7 — Merge Queue & Conflict Escalation**: Verifies per-folder serial `ovnfs apply --atomic`, Reviewed-SHA lock (`reviewed_head_drift`), `ovnfs pull` conflict resolution with preset escalation, and human A/B fallback.
 
 ### Layer B — Public Statistical Benchmarks (`eval/`, Paired A/B ROI Proof)
 Run at milestone acceptance, holding the coding model fixed and varying only the harness across **N ≥ 20–30 real concurrent task pairs** sampled from public 2026 benchmarks:
@@ -57,11 +57,11 @@ Run at milestone acceptance, holding the coding model fixed and varying only the
 3. **Never Auto-Delete `Blocked` Cards**: Weekly cleanup/archiving applies ONLY to `Done` (idle >72h) and explicit user-archived items. Stale `Blocked` cards may ONLY be dimmed/demoted and MUST auto-restore brightness when external events arrive.
 4. **Evidence-Gated `Done` for AI, Unconditional `Force Done` for Human**: Workers (`trust=medium`) cannot self-attest `done` without deterministic verifier evidence; human approvals bind to exact `commit_sha` and invalidate on head drift; humans (`origin=user_direct, trust=high`) can ALWAYS override via `Force Done`.
 5. **Deterministic Red-Lines Above Decision Model (`[decision]`)**: Irreversible/high-risk actions, retry caps (default 3; no `--max-time` or mandatory `--max-cost` cap), and trust boundaries are enforced in Fast Path code; the pluggable `[decision]` model outputs strict schema enums and fails closed to `queue_p1` on low confidence or parse error.
-6. **Zero-A2A Overlap Coordination**: No point-to-point A2A chatter protocol; cross-card overlap is detected via `active_paths` (`ovnfs diff` / `git diff`), pushed as `<150`-token read-only board slices to affected Workers, and surfaced as `⚡` badges + 1-click P1 serialization on the Dashboard.
+6. **Zero-A2A Conflict Handling**: No point-to-point A2A chatter protocol; concurrent edits run in isolated checkouts and converge through the per-folder serial Merge Queue (`ovnfs apply --atomic` / `ovnfs pull`) with automatic worker conflict resolution and human A/B fallback.
 7. **Zero External Memory Coupling**: `hugin` MUST have zero knowledge of or dependency on `munin` (or any other memory tool). External tools consume `hugin`'s standard exported archive or read-only SQLite independently.
 8. **Thin UI Surfaces**: `surfaces/web/` (primary single-file localhost HTML docked in Tern Browser Block), `surfaces/tern/` (minimal P0 `cx:notify` + tab focus), and any future `surfaces/vscode/` MUST contain zero business logic.
 9. **English-Only Code Comments**: All source code comments and docstrings in `src/`, `tests/`, `adapters/`, `surfaces/`, and `integrations/` MUST be written in English (never Chinese). Declarative config and prompt files (`config/`, `~/.config/hugin/`) are exempt.
-10. **No Unexplained Magic Numbers**: Source code under `src/` MUST NOT hardcode unexplained magic numbers (timeouts, truncation limits, thresholds, retention windows, poll intervals, retry caps). Every operational number MUST live in declarative config (`config/defaults/hugin.toml` / `routes.toml`) or a clearly named constant with documented semantics — or have no artificial cap at all.
+10. **No Unexplained Magic Numbers**: Source code under `src/` MUST NOT hardcode unexplained magic numbers (timeouts, truncation limits, thresholds, retention windows, poll intervals, retry caps). Every operational number MUST live in declarative config (`config/defaults/hugin.toml`) or a clearly named constant with documented semantics — or have no artificial cap at all.
 11. **Personal OSS Hygiene**: This repository is published under a personal identity. NEVER commit company-internal names, cluster names, internal repo paths, or work email addresses anywhere in code, tests, docs, or git commits.
 
 ---

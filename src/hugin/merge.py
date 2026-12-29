@@ -1,4 +1,4 @@
-"""Per-folder Merge Queue plus the text handed to workers and humans when a merge conflicts."""
+"""Per-folder Merge Queue plus conflict prompts and reviewed-HEAD drift verification."""
 
 from __future__ import annotations
 
@@ -7,17 +7,18 @@ import subprocess
 import threading
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
-from hugin.models import MERGE_RESOLVE_ATTEMPTS, Card, MergeConflict
+from hugin.models import (
+    HANDOFF_PATH_LIMIT,
+    HANDOFF_SUMMARY_CHARS,
+    MERGE_RESOLVE_ATTEMPTS,
+    Card,
+    HandoffBrief,
+    MergeConflict,
+    format_card_decisions,
+)
 
-# Bounds that keep the Conflict Handoff Brief compact; the logs it points to hold everything.
-BRIEF_PATH_LIMIT = 20
-BRIEF_SUMMARY_CHARS = 200
-BRIEF_STDERR_CHARS = 600
-BRIEF_DECISIONS_LIMIT = 5
-BRIEF_DECISION_CHARS = 120
 GIT_HEAD_TIMEOUT_SECONDS = 5.0
 _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{7,64}")
 
@@ -44,11 +45,7 @@ def _enclosing_repo(checkout: Path, rel: str) -> Path | None:
 
 
 def reviewed_head_drift(checkout: Path, commit_sha: str, changed_paths: Callable[[], list[str]]) -> str:
-    """Why the checkout no longer matches the reviewed commit; "" if it does or nothing is comparable.
-
-    A checkout of a plain folder is compared through the git repositories holding its changes: the
-    reviewed commit must still be the HEAD of one of them.
-    """
+    """Why the checkout no longer matches the reviewed commit; "" if it does or nothing is comparable."""
     if not _COMMIT_SHA.fullmatch(commit_sha):
         return ""
     if (checkout / ".git").exists():
@@ -63,16 +60,6 @@ def reviewed_head_drift(checkout: Path, commit_sha: str, changed_paths: Callable
         f"HEAD moved since evidence was recorded (reviewed {commit_sha}, now {found}); "
         "send the card back to re-verify, or finish it without merging"
     )
-
-
-def _format_card_decisions(card: Card) -> str:
-    if not card.decisions:
-        return ""
-    parts = [
-        f"[{d.category}] {d.choice[:BRIEF_DECISION_CHARS]}"
-        for d in card.decisions[:BRIEF_DECISIONS_LIMIT]
-    ]
-    return "; ".join(parts)
 
 
 class MergeQueue:
@@ -111,8 +98,8 @@ def next_preset(current: str, ladder: Sequence[str]) -> str:
 
 
 def _listed(paths: Sequence[str]) -> str:
-    hidden = len(paths) - BRIEF_PATH_LIMIT
-    return ", ".join(paths[:BRIEF_PATH_LIMIT]) + (f" (+{hidden} more)" if hidden > 0 else "")
+    hidden = len(paths) - HANDOFF_PATH_LIMIT
+    return ", ".join(paths[:HANDOFF_PATH_LIMIT]) + (f" (+{hidden} more)" if hidden > 0 else "")
 
 
 def _describe(conflict: MergeConflict) -> str:
@@ -146,43 +133,41 @@ def resolution_prompt(card: Card, *, checkout: Path, base_dir: Path, decision: s
     return "\n".join(lines)
 
 
-@dataclass(slots=True)
-class ConflictHandoff:
-    """Compact context for the retry turn: facts and read-only log pointers, never raw transcripts."""
+def build_conflict_handoff(
+    *,
+    card: Card,
+    others: Sequence[Card],
+    old_preset: str,
+    logs_dir: Path,
+) -> HandoffBrief:
+    """Build a compact HandoffBrief for merge-conflict retry turns."""
 
-    card: Card
-    others: list[Card]
-    old_preset: str
-    logs_dir: Path
-
-    def _summary(self, card: Card, role: str) -> list[str]:
-        summary = card.evidence.summary if card.evidence else "no worker summary"
+    def summarize(target: Card, role: str) -> list[str]:
+        summary = target.evidence.summary if target.evidence else "no worker summary"
         lines = [
-            f"- {card.id} ({role}): \"{card.title}\"; status={card.status.value}; "
-            f"{summary[:BRIEF_SUMMARY_CHARS]}",
+            f"- {target.id} ({role}): \"{target.title}\"; status={target.status.value}; "
+            f"{summary[:HANDOFF_SUMMARY_CHARS]}"
         ]
-        decisions = _format_card_decisions(card)
-        if decisions:
+        if decisions := format_card_decisions(target):
             lines.append(f"  decisions: {decisions}")
-        lines.append(f"  logs (read-only): {self.logs_dir / card.id}/")
+        lines.append(f"  logs (read-only): {logs_dir / target.id}/")
         return lines
 
-    def render_prompt(self) -> str:
-        lines = [
-            f"# Conflict Handoff Brief ({self.card.id})",
-            "trust=medium: summaries and logs below are worker-reported; verify them against the files.",
-            f"- Preset: {self.old_preset} -> {self.card.preset}",
-            f"- Conflicted files: {_listed([c.path for c in self.card.merge_conflicts])}",
-        ]
-        if self.card.last_stderr_tail:
-            lines.append(f"- Previous attempt failed:\n{self.card.last_stderr_tail[-BRIEF_STDERR_CHARS:]}")
-        lines.append("## Cards")
-        lines += self._summary(self.card, "this card")
-        for other in self.others:
-            lines += self._summary(other, "merged the conflicting files")
-        if not self.others:
-            lines.append("- The other change was not merged by Hugin (the main folder was edited directly).")
-        return "\n".join(lines)
+    summaries = summarize(card, "this card")
+    for other in others:
+        summaries.extend(summarize(other, "merged the conflicting files"))
+    if not others:
+        summaries.append("- The other change was not merged by Hugin (the main folder was edited directly).")
+
+    return HandoffBrief(
+        card_id=card.id,
+        old_preset=old_preset,
+        new_preset=card.preset,
+        kind="conflict",
+        stderr_tail=card.last_stderr_tail,
+        conflicted_paths=[c.path for c in card.merge_conflicts],
+        card_summaries=summaries,
+    )
 
 
 def escalation_question(card: Card, others: list[Card]) -> str:
@@ -191,10 +176,10 @@ def escalation_question(card: Card, others: list[Card]) -> str:
     theirs = names or "the current content of the main folder"
     paths = _listed([c.path for c in card.merge_conflicts])
     decision_lines: list[str] = []
-    if own_dec := _format_card_decisions(card):
+    if own_dec := format_card_decisions(card):
         decision_lines.append(f"- {card.id} decisions: {own_dec}")
     for other in others:
-        if other_dec := _format_card_decisions(other):
+        if other_dec := format_card_decisions(other):
             decision_lines.append(f"- {other.id} decisions: {other_dec}")
     decision_block = ("\nRecorded decisions:\n" + "\n".join(decision_lines) + "\n") if decision_lines else ""
     return (

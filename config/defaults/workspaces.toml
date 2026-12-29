@@ -1,5 +1,5 @@
 # Hugin Pluggable Workspace Isolation Providers
-# Supports ovnfs, git_worktree, direct (no CoW), or any custom CoW tool (e.g. LayerFS).
+# Supports ovnfs, git_worktree, or direct (no CoW).
 # If the preferred provider is unavailable, Hugin falls back transparently in `fallback_order`
 # and records the active provider on the card timeline.
 
@@ -19,12 +19,3 @@ label = "git worktree (isolated branch worktree)"
 kind = "direct"
 binary = ""
 label = "direct (host workspace, no CoW isolation)"
-
-# Example custom CoW provider (e.g. LayerFS):
-# [providers.layerfs]
-# kind = "command"
-# binary = "layerfs"
-# label = "LayerFS (custom CoW)"
-# create_cmd = ["layerfs", "mount", "{base_dir}", "--name", "{name}"]
-# diff_cmd = ["layerfs", "diff", "{name}", "--stat"]
-# remove_cmd = ["layerfs", "unmount", "{name}"]

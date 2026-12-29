@@ -463,9 +463,9 @@ def deep_review_child(review: ReviewCtx) -> None:
     child = next(card for card in state["cards"] if card["id"] == child_id)
     assert child["parent_id"] == CARD_ID
     assert child["priority"] == "DEEP"
-    assert child["preset"] == "deep"
+    assert child["model_override"] == "github-copilot/gpt-6.2-sol-1m"
     assert child["inject_prompt"] == "prompts/review.md"
-    assert child["isolation"] == "ovnfs_ephemeral"
+    assert child["isolation"] == "ephemeral"
     assert child["origin"] == "user_direct"
 
 

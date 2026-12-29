@@ -8,7 +8,6 @@ const HUGIN_URL = process.env.HUGIN_URL || "http://127.0.0.1:18765";
 
 interface BoardCard {
   status?: string;
-  overlap?: { resolved?: string | null } | null;
 }
 
 interface BoardState {
@@ -94,9 +93,9 @@ export default function registerHuginExtension(pi: ExtensionApi): void {
         const pending = cards.filter((c) => c.status === "awaiting_approval").length;
         const running = cards.filter((c) => c.status === "running").length;
         const blocked = cards.filter((c) => c.status === "blocked").length;
-        const overlaps = cards.filter((c) => c.overlap && !c.overlap.resolved).length;
+        const review = cards.filter((c) => c.status === "needs_review").length;
         ctx.ui?.notify?.(
-          `Hugin (${HUGIN_URL}) — 待批: ${pending} · Running: ${running} · Blocked: ${blocked} · ⚡重叠: ${overlaps}`,
+          `Hugin (${HUGIN_URL}) — Pending: ${pending} · Running: ${running} · Review: ${review} · Blocked: ${blocked}`,
           "info",
         );
         return;

@@ -192,7 +192,7 @@ def test_taken_over_card_is_only_resumed_by_an_explicit_unblock(
 ) -> None:
     store = BoardStore(tmp_path / "board.sqlite", clock=SimulatedClock())
     store.create_card(card_id="HUG-599", title="Dependency", status=CardStatus.RUNNING)
-    store.create_card(card_id=CARD_ID, title="Dependent", status=CardStatus.RUNNING, depends_on_id="HUG-599")
+    store.create_card(card_id=CARD_ID, title="Dependent", status=CardStatus.RUNNING, depends_on_ids=["HUG-599"])
     runner = _runner(tmp_path, store, held_worker)
 
     runner.takeover_card(CARD_ID)

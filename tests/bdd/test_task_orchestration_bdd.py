@@ -273,9 +273,13 @@ def given_two_with_decisions(ctx: OrchCtx, c1: str, c2: str, rel: str) -> None:
         co = OvnfsManager().ensure_checkout(ctx.main, cid)
         (co / rel).write_text(f"{text}\n", encoding="utf-8")
         ctx.store.set_active_workspace(cid, checkout_path=str(co), provider="ovnfs")
-        ctx.store.record_decisions(
-            cid,
-            [
+        ctx.store.submit_evidence(
+            card_id=cid,
+            commit_sha="sha-" + cid,
+            test_cmd="gates",
+            exit_code=0,
+            summary=f"did {cid}",
+            decisions=[
                 DecisionItem(
                     category="behavior_boundary",
                     choice=choice,
@@ -286,7 +290,6 @@ def given_two_with_decisions(ctx: OrchCtx, c1: str, c2: str, rel: str) -> None:
                 )
             ],
         )
-        ctx.store.mark_needs_review(card_id=cid, commit_sha="sha-" + cid, test_cmd="gates", summary=f"did {cid}")
 
 
 @given("the conflict worker submits an ack-required decision while resolving")
@@ -515,7 +518,7 @@ def then_ephemeral_fails_closed(ctx: OrchCtx) -> None:
 
 @when(parsers.parse('a Lead Card "{card_id}" is created in lane "{lane}"'))
 def when_lead_lane(ctx: OrchCtx, card_id: str, lane: str) -> None:
-    ctx.store.create_card(card_id=card_id, title=f"Lead {card_id}", priority=Priority.DEEP, lane=lane)
+    ctx.store.create_card(card_id=card_id, title=f"Lead {card_id}", priority=Priority.DEEP)
 
 
 @when(parsers.parse('ephemeral subtasks "{c1}", "{c2}", and "{c3}" are created under "{parent_id}"'))
@@ -698,9 +701,13 @@ def when_subtasks_done_context(ctx: OrchCtx, c1: str, c2: str) -> None:
             summary=summary,
             output_path=str(report_file),
         )
-        ctx.store.record_decisions(
-            cid,
-            [
+        ctx.store.submit_evidence(
+            card_id=cid,
+            commit_sha=f"sha-{cid}",
+            test_cmd="pytest",
+            exit_code=0,
+            summary=summary,
+            decisions=[
                 DecisionItem(
                     category="assumption",
                     choice=choice,

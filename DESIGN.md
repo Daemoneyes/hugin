@@ -26,7 +26,7 @@ flowchart TB
     subgraph CorePlane["Layer 3: Hugin Core (Single-Process Local Daemon / CLI / MCP)"]
         Core["Board State Machine<br/>Single SQLite (WAL) · Row-Version Safety · Version-Bound Approval"]
         Watchdog["30s Local Process Inspector<br/>PID Alive · --max-time · Evidence-Gated Done · Blocked Dimming"]
-        Overlap["Zero-A2A Overlap Detector<br/>ovnfs/git diff active_paths -> ⚡ Badge + <150-tok Slice Push"]
+        MergeQ["Per-Folder Serial Merge Queue<br/>ovnfs apply --atomic · Reviewed-SHA Lock · Auto Conflict Resolution"]
         Policy["Cross-Repo Workflow Kernels<br/>bugfix.md · review.md · deep_design.md · ping_triage.md"]
     end
 
@@ -43,7 +43,7 @@ flowchart TB
     Surface <--> Core
     Core <--> Fast --> DM
     Watchdog --> Core
-    Overlap --> Core
+    MergeQ --> Core
     Core <--> Policy
     Core <--> Router & Workers
 ```
@@ -55,19 +55,17 @@ flowchart TB
 ### 3.1 Pluggable Decision Model (`[decision]`) & Router `scout` Delegation
 - **Router + Async Read-Only `scout`**: Router itself never reads large files or executes edits (keeping its context clean at ~15K–30K tokens for 5–6+ concurrent topics, and freely resettable anytime since SQLite is truth). For ambiguous or cross-repo tasks, Router spawns an async, non-blocking read-only `scout` that returns a compressed ≤300-token 4-field brief: `{repos, key_files, overlap_risk, suggested_tier}`, which is attached directly to the card so the Worker skips blind exploration.
 - **Fast Path (Deterministic, 0ms, 0 token)**: Enforces absolute invariants that no model may override: irreversible/high-risk action blocking, `--max-time` & retry cap (default 3; **no mandatory `--max-cost` cap**), `user_direct (high)` trust floor, `commit_sha` approval invalidation, and `Blocked > 48h` visual dimming (never auto-deleted).
-- **Slow Path (`[decision]`) — Multi-Probe + Declarative `routes.toml` (No Hardcoded Python Flows)**:
-  - Python Core NEVER hardcodes rigid pipelines (e.g., Spike → Code → Review). Core is a thin neutral substrate; all workflow flexibility lives in user-editable config (`~/.config/hugin/routes.toml`, `presets/*.toml`, `prompts/*.md`).
-  - `[decision]` runs a set of tiny, parallel classification probes (e.g., `write: readonly|write`, `risk: low|high`, `complexity: trivial|standard|deep`, `mode: quick_draft|rigorous`).
-  - Probe outputs match a declarative rule in `routes.toml` that selects: **`preset` + soft `inject_prompt` (Markdown context guiding AI flow, e.g., quick-draft vs rigorous self-dispatched Reviewer) + `isolation` (`workspace_readonly|ovnfs`) + `approval` (`auto|human`)**.
-  - **Fail-closed**: any probe parse error or `confidence < threshold` automatically falls back to `approval = human` (waiting indefinitely at 0 cost/0 token).
-  - **Full Human Override**: On the Dashboard approval card, the matched `preset`, `inject_prompt`, `isolation`, and `priority` are pre-filled as dropdowns so the human can override any field in 1 click (plus an optional inline Comment). Every override is logged in `decision_overrides`.
+- **Slow Path (`[decision]` in `hugin.toml`) — Lifecycle Decision Engine (`decision.py`)**:
+  - Card creation is driven by the human or chat Orchestrator; the pluggable `[decision]` model (supporting both OpenAI JSON and `single_token` `max_tokens=1` classifiers) handles bounded grey-zone lifecycle decisions behind Fast Path red-lines:
+    1. **Post-turn Review Triage** (`should_spawn_review`): `self_review` vs. spawning an independent read-only Review child card (`[review].models` via `--model`).
+    2. **Worker Failure Recovery** (`classify_failure`): `retry_same` vs. `escalate_preset` vs. `block_human`.
+    3. **Merge Conflict Triage** (`triage_conflict`): `escalate_preset` vs. early `ask_human` (A/B choice).
+  - **Fail-closed**: disabled, unreachable, unparseable, or `confidence < confidence_threshold` always falls back to the safe default.
 
-### 3.1b 1-Level Subtask Rules (`parent_id` + `depends_on_id`)
-- **Strict 1-Level Cap (No Jira Trees)**: Single-PR steps (*read → edit → test → lint*) stay as milestones inside 1 card. Subtasks (`parent_id`, max depth = 1, 2–4 children) are created ONLY for independent PRs/repos, genuinely parallel modules, or staged big migrations.
-- **Who Splits & Approval**:
-  - Human in a Deep Focus session can split directly.
-  - Router (macro external boundaries: ≥2 repos / explicit phases) and Workers (micro scope-creep / prerequisite blocker discovered in code) call `card_propose_split(subtasks[])` → lands in Decision Inbox for 1-click `[Approve & Dispatch]` or `[Reject]` (optional auto-split allowed ONLY for pure read-only research or explicitly configured templates).
-- **Automatic Unblocking**: When `card A` reaches `done`, the 30s inspector unlocks any `Blocked` card with `depends_on_id == A`.
+### 3.1b 1-Level Subtask Rules (`parent_id` + `depends_on_ids`)
+- **Strict 1-Level Cap (No Jira Trees)**: Single-PR steps (*read → edit → test → lint*) stay as milestones inside 1 card. Subtasks (`parent_id`, max depth = 1) are created only for independent PRs/repos, genuinely parallel discovery spikes, or staged migrations.
+- **Worker-Spawned Children**: When `HUGIN_CARD_ID` is set, `board_create_card` forces `parent_id` to the worker's own card (`origin=agent_derived, trust=medium`), inherits `workspace_dir`, and allows `auto_start` only for isolated `ephemeral` children.
+- **Automatic Fan-In Unblocking**: When every prerequisite in `card_dependencies` reaches `done` or `archived`, any `blocked` dependent with an empty `blocked_reason` atomically transitions to `running`.
 
 ### 3.2 Headless Model Assignment & Complexity Tiers (`hugin.toml`)
 All target harnesses support headless model selection; `HarnessAdapter` maps a card's complexity tier (`t1`–`t4`) to exact CLI flags:
@@ -88,14 +86,11 @@ All target harnesses support headless model selection; `HarnessAdapter` maps a c
      - **During session**: clicking **Focus** jumps into the card's bound interactive Harness session (muting all P1, allowing only P0) for uninterrupted 20–30 turn deep design.
      - **After session**: the session writes finalized decisions back to the card and optionally spawns `Fast` child cards for background POC/implementation.
 
-### 3.4 Zero-A2A Overlapping-Area Coordination
-No heavy point-to-point A2A protocol and no reliance on AI "remembering" to poll other cards:
-1. **Automatic Path Capture**: The 30s local inspector records each active Worker's real touched paths (`ovnfs diff --stat` / `git diff --name-only`) into `cards.active_paths`.
-2. **Intersection → Dashboard Badge + Substrate Push**: When two `Running` cards overlap on a directory/module:
-   - Both cards immediately display a **`⚡` Overlap Badge** on the Dashboard;
-   - Hugin pushes a `<150`-token read-only board slice (other card's goal + touched files) directly into both Workers' context.
-3. **1-Click Resolution**: If a Worker detects semantic conflict, it calls `card_flag_conflict(other_card, reason)` → surfaces a P1 coordination prompt with `[Serialize: pause B until A merges]` / `[Continue parallel]`.
-4. **Internal Subagents Stay Opaque**: Subagents spawned *inside* a Worker (e.g., OMP `task()`) are private to that Worker; Hugin never creates cards for them (OMP runs with `--wait-async` so the parent cleanly collects their results).
+### 3.4 Concurrent Conflict Resolution via Serial Merge Queue
+No heavy point-to-point A2A protocol and no manual path-locking ceremony:
+1. **Per-Folder Serial Merge Queue (`merge.py`)**: `mergeable` cards apply changes one at a time via `ovnfs apply --atomic`, enforcing the Reviewed-SHA lock (`reviewed_head_drift`).
+2. **Automatic Conflict Resolution**: On conflict, the main folder stays untouched; Hugin runs `ovnfs pull` into the card's own checkout (`resolving_conflict`), resumes its worker, and escalates preset on attempt 2 with a compact Conflict Handoff Brief (or asks the human A/B early if `[decision]` flags a semantic contradiction).
+3. **Internal Subagents Stay Opaque**: Subagents spawned *inside* a Worker (e.g., OMP `task()`) are private to that Worker; Hugin never creates cards for them (OMP runs with `--wait-async` so the parent cleanly collects their results).
 
 ### 3.5 Primary UI Surface (Prototype B: Localhost Single-File HTML)
 - **Zero-build single-file HTML + SSE** served by Hugin Core (`127.0.0.1:<port>` by default; optional LAN IP + token for external browsers).
@@ -108,28 +103,29 @@ No heavy point-to-point A2A protocol and no reliance on AI "remembering" to poll
   - **Idle (0 pending)**: Tab title `Hugin` + calm neutral favicon dot.
   - **Pending P1 Approvals / AI Feedback Requests (Pull-Only, 0 popups)**: Tab title `(N) Hugin` + amber dot — silently batches until your next 2–3h sweep.
   - **P0 Break-Glass Only**: Tab title `🔴 ! Hugin (N)` + red `!` SVG favicon + Browser `Notification` API (plus optional 1-line terminal `OSC 777` fallback over SSH). No Tern Luau plugin required.
-- **Post-Turn Review Gate** (`review.py`, off by default): after a clean worker turn the card stays `running` while the repo `check_cmd` and fresh read-only reviewer passes run; a deterministic severity gate sends findings back for at most `review.rounds` fix turns (`cards.review_round`). `Merge & Done` additionally requires the checkout HEAD to still match the evidence `commit_sha`.
+- **Independent Review Child Cards & Lifecycle Decision Model** (`decision.py`, `runner.py`): simple changes self-review on the worker card via structured `decisions` and summary; complex or risky changes (Fast Path thresholds, `[decision]` model grey-zone classification, or Dashboard **Deep Review** button) spawn an independent read-only `ephemeral` Review child card invoked with explicit `--model` from `[review].models` (decoupled from write-code presets, reserving multi-model adversarial debate up to `max_debate_rounds`). An optional `check_cmd` turns evidence red on non-zero exit. `Merge & Done` enforces the Reviewed-SHA lock (`reviewed_head_drift`).
 - **Pluggable Session Backends**: A worker turn runs behind `SessionBackend` (`start` / `focus` / `stop`): an interactive Tern sidebar session when Tern is reachable, otherwise a headless subprocess. The harness reports each finished turn to a file, so card state comes only from SQLite, MCP evidence, and persisted logs, never from terminal UI.
 - **Human Overrides & Respawn Handoff**:
   - Evidence-Gated `Done` restricts **only** AI (`trust=medium`). Humans (`origin=user_direct, trust=high`) can ALWAYS click **`Force Done`** to close any card unconditionally.
   - **`Take Over`** focuses a live Tern session without stopping it. Otherwise it first moves a running card to `Blocked`, stops the worker, and resumes the same session interactively with the card's preset models; no scheduler tick or dependency unlock restarts it, and the human hands it back with `Unblock` or `Respawn`.
   - **`Respawn`** restarts a stuck/crashed/drifted worker with an automatic ≤500-token **Attempt Handoff Brief** (objective exit code + last 30 lines of test stderr + `git diff --stat` + human `trust=high` notes). It **preserves the current `ovnfs` checkout by default** unless the human explicitly checks "force reset" (which archives the failed diff summary before resetting), and supports **upgrading `preset`** on respawn.
-  - Global Do-Not-Disturb (`仅 P0 破窗`) lives in the topbar rather than per-card `Focus` buttons.
 
-### 3.6 MCP Tool Surface (8 Atomic Tools, Role-Scoped)
-- **Router**: `board_list`, `board_create_card` *(with optional 1-level `parent_id`, fan-in `depends_on_ids`)*, `board_get_card`, `board_respawn` *(forbidden inside worker context)*.
-- **Worker** *(scoped to own card when `HUGIN_CARD_ID` is set — accidental-misuse guardrail, not a hostile-shell sandbox)*: `card_append_note` *(clamped to `medium` trust)*, `card_submit_evidence` *(own card only; structured 6-field `decisions` with sticky `needs_human_ack` hold; mergeable unmerged checkouts and ephemeral research stay in `needs_review`)*, `card_request_decision`, `card_flag_conflict`.
+### 3.6 MCP Tool Surface (7 Atomic Tools, Role-Scoped)
+- **Router**: `board_list`, `board_create_card` *(with optional 1-level `parent_id`, fan-in `depends_on_ids`, semantic `isolation`: `ephemeral|mergeable|direct`, optional `model_override`)*, `board_get_card`, `board_respawn` *(forbidden inside worker context)*.
+- **Worker** *(scoped to own card when `HUGIN_CARD_ID` is set — accidental-misuse guardrail, not a hostile-shell sandbox)*: `card_append_note` *(clamped to `medium` trust)*, `card_submit_evidence` *(own card only; structured 6-field `decisions` with sticky `needs_human_ack` hold; mergeable unmerged checkouts and ephemeral research stay in `needs_review`)*, `card_request_decision`.
 - **3-Layer Context Injection (`runner.py:_build_prompt`)**: (1) parent `trust=HIGH, kind=human` constraints (boilerplate excluded), (2) bounded `medium-trust` 1-hop upstream slice (`summary`, `decisions`, persisted `last_output_path`) for `depends_on_ids`, (3) thin sibling coordinates (`id`, `status`, `title`).
 
 ---
 
 ## 4. SQLite Schema (`~/.local/share/hugin/hugin.sqlite`, WAL Mode)
 
-Core tables (single source of truth; `hugin export` renders Markdown/JSONL archives on demand):
-- `cards`: `id`, `parent_id` *(nullable, max depth 1)*, `depends_on_id` *(legacy alias, backfilled)*, `decisions_json`, `decision_ack_required` *(sticky hold)*, `review_round`, `title` (human-readable), `lane` (`deep|fast`), `status` (`awaiting_approval|running|needs_review|merging|resolving_conflict|blocked|failed|done|archived`), `priority` (`P0..P3|DEEP`), `dimmed`, `isolation`, `workspace_dir` *(inherited by children)*, `blocked_reason` *(set on human Block/Reject/Overlap/Takeover so auto-unlock never restarts them)*, `active_checkout_path`, `approved_sha`, `version`, `created_at`, `updated_at`.
-- `card_dependencies`: `(card_id, depends_on_id)` composite-PK table with foreign keys, evaluated inside `BEGIN IMMEDIATE` transactions for zero-lost-wakeup fan-in unlocks.
-- `card_timeline`: append-only interleaved entries (`card_id`, `author_type: human|agent|system`, `trust: high|medium|low`, `kind: milestone|comment|decision_req|evidence|conflict|override`, `body`, `meta_json`, `created_at`).
-- `decision_overrides`: `{id, card_id, input_snapshot_json, model_output_json, human_override_json, created_at}`.
+Core tables (`src/hugin/schema.py`, single source of truth; `hugin export` renders Markdown/JSONL archives on demand):
+- `projects` & `project_sequences`: project-scoped card ID counters.
+- `cards`: `id`, `parent_id` *(nullable, max depth 1)*, `decisions_json`, `decision_ack_required` *(sticky hold)*, `title`, `status` (`awaiting_approval|running|needs_review|merging|resolving_conflict|blocked|done|archived`), `priority` (`P0..P3|DEEP`), `dimmed`, `preset`, `model_override`, `inject_prompt`, `isolation` (`ephemeral|mergeable|direct`), `workspace_dir` *(inherited by children)*, `blocked_reason` *(set on failure/human Block/Reject/Takeover so auto-unlock never restarts them)*, `active_checkout_path`, `active_provider`, `merge_attempt`, `merge_conflicts`, `version`, `created_at`, `updated_at`, `status_changed_at`.
+- `card_dependencies`: `(card_id, depends_on_id)` composite-PK table evaluated inside `BEGIN IMMEDIATE` transactions for zero-lost-wakeup fan-in unlocks.
+- `merged_paths`: `(base_dir, path)` → `card_id` tracking last merger per path for conflict attribution.
+- `worker_runs`: execution ledger (`attempt_id`, `card_id`, `pid`, `preset`, `provider`, `started_at`, `finished_at`, `exit_code`, `outcome`, `output_path`, `stderr_path`).
+- `timeline`: append-only interleaved entries (`card_id`, `ts`, `kind`, `actor`, `text`, `trust: high|medium|low`).
 
 ---
 

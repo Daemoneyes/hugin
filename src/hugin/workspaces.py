@@ -1,4 +1,4 @@
-"""Pluggable CoW workspace isolation providers (ovnfs, git_worktree, direct, or custom command templates)."""
+"""Pluggable workspace isolation providers (ovnfs, git_worktree, direct)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hugin.config import WorkspaceProviderSpec, WorkspacesConfig, load_workspaces_config
-from hugin.models import MergeConflict
+from hugin.models import MergeConflict, normalize_isolation
 
 WORKSPACE_HASH_LEN = 6
 PROVIDER_CMD_TIMEOUT_SECONDS = 30.0
@@ -115,11 +115,7 @@ class OvnfsManager:
         return proc.stdout.strip() if proc.returncode == 0 else ""
 
     def changed_paths(self, card_id: str, base_dir: Path | None = None) -> list[str]:
-        """Paths the card changed, relative to its checkout root."""
         return self._diff_card_checkout(card_id, base_dir, "--name-only").splitlines()
-
-    def diff_patch(self, card_id: str, base_dir: Path | None = None) -> str:
-        return self._diff_card_checkout(card_id, base_dir, "-p")
 
     def _diff_card_checkout(self, card_id: str, base_dir: Path | None, flag: str) -> str:
         path = self.find_checkout_path(card_id, base_dir)
@@ -146,7 +142,6 @@ class OvnfsManager:
         return self._merge_card_checkout("pull", card_id, base_dir)
 
     def list_conflict_files(self, path: Path) -> list[str]:
-        """Paths of the checkout at `path` that still conflict with its folder."""
         return [c.path for c in self._run_merge(["pull", path.name, "--dry-run"]).conflicts]
 
     def _merge_card_checkout(self, verb: str, card_id: str, base_dir: Path | None, *flags: str) -> MergeResult:
@@ -198,7 +193,7 @@ class OvnfsManager:
 
 
 class WorkspaceManager:
-    """Resolves isolated workspaces via workspaces.toml (ovnfs, git_worktree, custom CoW, or direct)."""
+    """Resolves isolated workspaces via workspaces.toml (ovnfs, git_worktree, or direct)."""
 
     def __init__(
         self,
@@ -255,16 +250,6 @@ class WorkspaceManager:
         )
         return wt_path
 
-    def _run_custom_cmd(self, template: list[str], *, base_dir: Path, name: str) -> subprocess.CompletedProcess[str]:
-        argv = [arg.format(base_dir=str(base_dir), name=name) for arg in template]
-        return subprocess.run(
-            argv,
-            text=True,
-            capture_output=True,
-            timeout=PROVIDER_CMD_TIMEOUT_SECONDS,
-            check=False,
-        )
-
     def ensure_workspace(
         self,
         *,
@@ -274,7 +259,8 @@ class WorkspaceManager:
         reset: bool = False,
         require_isolated: bool = False,
     ) -> ResolvedWorkspace:
-        if isolation == "host_direct":
+        norm = normalize_isolation(isolation)
+        if norm == "direct":
             if require_isolated:
                 raise RuntimeError(f"card {card_id} requires an isolated workspace provider")
             return ResolvedWorkspace(path=base_dir, provider="direct")
@@ -291,11 +277,7 @@ class WorkspaceManager:
                     continue
                 try:
                     path = mgr.ensure_checkout(base_dir, card_id, reset=reset)
-                    return ResolvedWorkspace(
-                        path=path,
-                        provider=pname,
-                        fallback_note="; ".join(fallback_reasons),
-                    )
+                    return ResolvedWorkspace(path=path, provider=pname, fallback_note="; ".join(fallback_reasons))
                 except Exception as exc:
                     fallback_reasons.append(f"{pname} failed: {exc}")
                     continue
@@ -306,32 +288,10 @@ class WorkspaceManager:
                     continue
                 try:
                     path = self._ensure_git_worktree(base_dir, card_id, reset=reset)
-                    return ResolvedWorkspace(
-                        path=path,
-                        provider=pname,
-                        fallback_note="; ".join(fallback_reasons),
-                    )
+                    return ResolvedWorkspace(path=path, provider=pname, fallback_note="; ".join(fallback_reasons))
                 except Exception as exc:
                     fallback_reasons.append(f"{pname} failed: {exc}")
                     continue
-
-            if spec.kind == "command" and spec.create_cmd:
-                if spec.binary and not shutil.which(spec.binary):
-                    fallback_reasons.append(f"{pname} binary missing")
-                    continue
-                name = self.ovnfs.checkout_name(card_id, base_dir)
-                if reset and spec.remove_cmd:
-                    self._run_custom_cmd(spec.remove_cmd, base_dir=base_dir, name=name)
-                proc = self._run_custom_cmd(spec.create_cmd, base_dir=base_dir, name=name)
-                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-                if proc.returncode == 0 and lines:
-                    return ResolvedWorkspace(
-                        path=Path(lines[-1]),
-                        provider=pname,
-                        fallback_note="; ".join(fallback_reasons),
-                    )
-                fallback_reasons.append(f"{pname} failed (rc={proc.returncode})")
-                continue
 
             if spec.kind == "direct":
                 if require_isolated:
@@ -371,10 +331,6 @@ class WorkspaceManager:
                 check=False,
             )
             return proc.stdout.strip() if proc.returncode == 0 else ""
-        if spec.kind == "command" and spec.diff_cmd:
-            name = self.ovnfs.checkout_name(card_id, base_dir)
-            proc = self._run_custom_cmd(spec.diff_cmd, base_dir=base_dir, name=name)
-            return proc.stdout.strip() if proc.returncode == 0 else ""
         return ""
 
     def remove_workspace(self, *, base_dir: Path, card_id: str, provider: str) -> None:
@@ -393,6 +349,3 @@ class WorkspaceManager:
                     timeout=PROVIDER_CMD_TIMEOUT_SECONDS,
                     check=False,
                 )
-        elif spec.kind == "command" and spec.remove_cmd:
-            name = self.ovnfs.checkout_name(card_id, base_dir)
-            self._run_custom_cmd(spec.remove_cmd, base_dir=base_dir, name=name)

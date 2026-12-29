@@ -25,7 +25,7 @@ from hugin.service import install_service, service_action
 from hugin.store import BoardStore
 
 DEFAULT_HUGIN_URL = "http://127.0.0.1:18765"
-DEFAULT_WATCH_STATES = "needs_review,blocked,failed,done,resolving_conflict"
+DEFAULT_WATCH_STATES = "needs_review,blocked,done,resolving_conflict"
 WATCH_TIMEOUT_EXIT_CODE = 8
 SSE_RECONNECT_SECONDS = 1.0
 SSE_SOCKET_TIMEOUT_SECONDS = 30.0

@@ -10,15 +10,21 @@ from typing import Any
 # Environment variable naming the card a worker process (and its MCP server) belongs to.
 CARD_ID_ENV = "HUGIN_CARD_ID"
 DEFAULT_PLAYBOOK = "prompts/implement.md"
-ISOLATION_MODES = ("ovnfs_ephemeral", "ovnfs_mergeable", "host_direct")
-ISOLATION_ALIASES = {"ovnfs": "ovnfs_mergeable"}
+REVIEW_PLAYBOOK = "prompts/review.md"
+ISOLATION_MODES = ("ephemeral", "mergeable", "direct")
+LEGACY_ISOLATION_MAP = {
+    "ovnfs_ephemeral": "ephemeral",
+    "ovnfs_mergeable": "mergeable",
+    "ovnfs": "mergeable",
+    "host_direct": "direct",
+}
 _PLAYBOOK_PATH = re.compile(r"prompts/[\w.-]+\.md")
 _PLAYBOOK_KINDS = {
     "prompts/research.md": "SPIKE",
     "prompts/orchestrate.md": "SPIKE",
     DEFAULT_PLAYBOOK: "FEAT",
     "prompts/rca.md": "RCA",
-    "prompts/review.md": "REVIEW",
+    REVIEW_PLAYBOOK: "REVIEW",
     "prompts/draft.md": "CHORE",
 }
 _FALLBACK_KIND = "FEAT"
@@ -34,11 +40,25 @@ DECISION_CATEGORIES = (
     "assumption",
 )
 _DECISION_KEYS = frozenset({"category", "choice", "alternatives", "reason", "risk", "needs_human_ack"})
-# Operational caps for structured decision records and upstream context slices.
+# Operational caps for structured decision records, handoffs, and upstream context slices.
 MAX_DECISION_ITEMS = 20
 MAX_DECISION_FIELD_CHARS = 500
 UPSTREAM_SLICE_SUMMARY_CHARS = 240
 UPSTREAM_SLICE_TOTAL_CHARS = 1800
+HANDOFF_EXTRA_NOTE_LIMIT = 2000
+HANDOFF_PATH_LIMIT = 20
+HANDOFF_SUMMARY_CHARS = 200
+HANDOFF_STDERR_CHARS = 600
+HANDOFF_DECISIONS_LIMIT = 5
+HANDOFF_DECISION_CHARS = 120
+
+
+def normalize_isolation(value: str) -> str:
+    """Normalize semantic isolation mode (accepting legacy ovnfs_* names on migration/input)."""
+    normalized = LEGACY_ISOLATION_MAP.get(value, value)
+    if normalized not in ISOLATION_MODES:
+        raise ValueError(f"unknown isolation {value!r}; expected one of {', '.join(ISOLATION_MODES)}")
+    return normalized
 
 
 def is_playbook_path(value: str) -> bool:
@@ -59,7 +79,6 @@ class CardStatus(StrEnum):
     RUNNING = "running"
     NEEDS_REVIEW = "needs_review"
     BLOCKED = "blocked"
-    FAILED = "failed"
     DONE = "done"
     ARCHIVED = "archived"
     MERGING = "merging"
@@ -227,43 +246,74 @@ class MergeConflict:
     markers: bool = False
 
 
-ATTEMPT_HANDOFF_EXTRA_NOTE_LIMIT = 2000
+def format_card_decisions(card: Card) -> str:
+    """Compact one-line summary of a card's recorded decisions."""
+    if not card.decisions:
+        return ""
+    parts = [
+        f"[{d.category}] {d.choice[:HANDOFF_DECISION_CHARS]}"
+        for d in card.decisions[:HANDOFF_DECISIONS_LIMIT]
+    ]
+    return "; ".join(parts)
 
 
 @dataclass(slots=True)
-class AttemptHandoff:
+class HandoffBrief:
+    """Unified bounded handoff brief for both Respawn attempts and Merge Conflict retries."""
+
     card_id: str
     old_preset: str
     new_preset: str
-    preserve_ovnfs: bool
-    last_exit_code: int | None
-    stderr_tail: str
-    diff_stat: str
+    kind: str = "respawn"  # "respawn" | "conflict"
+    preserve_workspace: bool = True
+    last_exit_code: int | None = None
+    stderr_tail: str = ""
+    diff_stat: str = ""
     human_notes: list[str] = field(default_factory=list)
     extra_note: str = ""
     prev_commit_sha: str = ""
+    conflicted_paths: list[str] = field(default_factory=list)
+    card_summaries: list[str] = field(default_factory=list)
 
     def render_prompt(self) -> str:
-        """Render a bounded <=500-token deterministic Attempt Handoff Brief."""
-        ovnfs_mode = (
-            "PRESERVED (continue from current ovnfs checkout state)"
-            if self.preserve_ovnfs
-            else "RESET (clean ovnfs checkout; previous failed diff archived below)"
+        """Render a bounded deterministic Handoff Brief."""
+        if self.kind == "conflict":
+            hidden = len(self.conflicted_paths) - HANDOFF_PATH_LIMIT
+            listed = ", ".join(self.conflicted_paths[:HANDOFF_PATH_LIMIT]) + (
+                f" (+{hidden} more)" if hidden > 0 else ""
+            )
+            lines = [
+                f"# Conflict Handoff Brief ({self.card_id})",
+                "trust=medium: summaries and logs below are worker-reported; verify them against the files.",
+                f"- Preset: {self.old_preset} -> {self.new_preset}",
+                f"- Conflicted files: {listed}",
+            ]
+            if self.stderr_tail:
+                lines.append(f"- Previous attempt failed:\n{self.stderr_tail[-HANDOFF_STDERR_CHARS:]}")
+            if self.card_summaries:
+                lines.append("## Cards")
+                lines.extend(self.card_summaries)
+            return "\n".join(lines)
+
+        ws_mode = (
+            "PRESERVED (continue from current checkout state)"
+            if self.preserve_workspace
+            else "RESET (clean checkout; previous failed diff archived below)"
         )
         lines = [
             f"# Attempt Handoff Brief ({self.card_id})",
             f"- Preset: {self.old_preset} -> {self.new_preset}",
-            f"- Isolation ovnfs: {ovnfs_mode}",
+            f"- Workspace isolation: {ws_mode}",
             f"- Last exit_code: {self.last_exit_code if self.last_exit_code is not None else 'n/a'}",
         ]
         if self.diff_stat:
             lines.append(f"- Diff stat: {self.diff_stat[:300]}")
         if self.stderr_tail:
-            lines.append(f"- Last stderr tail:\n{self.stderr_tail[-600:]}")
+            lines.append(f"- Last stderr tail:\n{self.stderr_tail[-HANDOFF_STDERR_CHARS:]}")
         if self.human_notes:
             lines.append("- Human high-trust constraints:")
-            for n in self.human_notes[-5:]:
-                lines.append(f"  * {n[:200]}")
+            for note in self.human_notes[-5:]:
+                lines.append(f"  * {note[:200]}")
         if self.prev_commit_sha:
             lines.append(
                 f"- Previous evidence commit: {self.prev_commit_sha} "
@@ -271,8 +321,8 @@ class AttemptHandoff:
             )
         if self.extra_note:
             extra_note = self.extra_note
-            if len(extra_note) > ATTEMPT_HANDOFF_EXTRA_NOTE_LIMIT:
-                extra_note = extra_note[:ATTEMPT_HANDOFF_EXTRA_NOTE_LIMIT] + "... [truncated]"
+            if len(extra_note) > HANDOFF_EXTRA_NOTE_LIMIT:
+                extra_note = extra_note[:HANDOFF_EXTRA_NOTE_LIMIT] + "... [truncated]"
             lines.append(f"- Respawn instruction: {extra_note}")
         return "\n".join(lines)
 
@@ -282,25 +332,20 @@ class Card:
     id: str
     title: str
     priority: Priority
-    lane: str
     status: CardStatus
     parent_id: str | None
-    depends_on_id: str | None
+    depends_on_ids: list[str]
     dimmed: bool
     preset: str
-    recommended_preset: str
     inject_prompt: str
-    recommended_prompt: str
     isolation: str
-    recommended_isolation: str
-    route_matched: str
     origin: str
     trust: TrustLevel
     version: int
     created_at: float
     updated_at: float
     status_changed_at: float
-    approved_sha: str | None = None
+    model_override: str = ""
     session_id: str = ""
     evidence: Evidence | None = None
     feedback_question: str | None = None
@@ -317,24 +362,18 @@ class Card:
     project_prefix: str = "HUG"
     merge_attempt: int = 0
     merge_conflicts: list[MergeConflict] = field(default_factory=list)
-    depends_on_ids: list[str] = field(default_factory=list)
     decisions: list[DecisionItem] = field(default_factory=list)
     decision_ack_required: bool = False
-    # Automatic fix turns the review gate has spent since the last human input.
-    review_round: int = 0
-
-    @property
-    def project(self) -> str:
-        return self.project_id
-
-    @property
-    def prefix(self) -> str:
-        return self.project_prefix
 
     @property
     def awaiting_decision(self) -> bool:
         """The worker asked a question and is paused until the human answers."""
         return self.status == CardStatus.BLOCKED and bool(self.feedback_question)
+
+    @property
+    def is_failed_run(self) -> bool:
+        """Blocked because the latest worker attempt exited non-zero."""
+        return self.status == CardStatus.BLOCKED and self.last_exit_code not in (None, 0)
 
     @property
     def kind(self) -> str:
@@ -343,7 +382,7 @@ class Card:
             return "BUG"
         return _PLAYBOOK_KINDS.get(self.inject_prompt, _FALLBACK_KIND)
 
-    def to_dict(self, timeline: list[TimelineEntry] | None = None, overlap: dict[str, Any] | None = None) -> dict[str, Any]:
+    def to_dict(self, timeline: list[TimelineEntry] | None = None) -> dict[str, Any]:
         return {
             "id": self.id,
             "title": self.title,
@@ -355,37 +394,27 @@ class Card:
             "active_checkout_path": self.active_checkout_path,
             "active_provider": self.active_provider,
             "project_id": self.project_id,
-            "project": self.project_id,
             "project_prefix": self.project_prefix,
-            "prefix": self.project_prefix,
             "priority": self.priority.value,
-            "lane": self.lane,
             "status": self.status.value,
             "parent_id": self.parent_id,
-            "depends_on": self.depends_on_id,
             "depends_on_ids": list(self.depends_on_ids),
             "decisions": [d.to_dict() for d in self.decisions],
             "decision_ack_required": self.decision_ack_required,
-            "review_round": self.review_round,
             "dimmed": self.dimmed,
             "preset": self.preset,
-            "recommended_preset": self.recommended_preset,
+            "model_override": self.model_override,
             "inject_prompt": self.inject_prompt,
-            "recommended_prompt": self.recommended_prompt,
             "isolation": self.isolation,
-            "recommended_isolation": self.recommended_isolation,
-            "route_matched": self.route_matched,
             "origin": self.origin,
             "trust": self.trust.value,
             "version": self.version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "status_changed_at": self.status_changed_at,
-            "approved_sha": self.approved_sha,
             "merge": {"attempt": self.merge_attempt, "conflicts": [c.path for c in self.merge_conflicts]},
             "session_id": self.session_id,
             "evidence": self.evidence.to_dict() if self.evidence else None,
             "feedback_request": {"question": self.feedback_question, "options": []} if self.feedback_question else None,
-            "overlap": overlap,
             "timeline": [e.to_dict() for e in (timeline or [])],
         }
