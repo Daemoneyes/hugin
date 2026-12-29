@@ -7,7 +7,12 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 
-from hugin.adapters import HarnessAdapter, WorkerRunResult, build_attempt_handoff
+from hugin.adapters import (
+    HarnessAdapter,
+    WorkerRunResult,
+    build_attempt_handoff,
+    classify_provider_error,
+)
 from hugin.config import RuntimeSettings, load_prompt_text, load_settings
 from hugin.merge import ConflictHandoff, MergeQueue, escalation_question, next_preset, resolution_prompt
 from hugin.models import (
@@ -31,6 +36,7 @@ _BOILERPLATE_ACTORS = frozenset({"You (Approve)", "You (Merge & Done)", "You (Fo
 
 DEFAULT_LOGS_DIR = Path.home() / ".local" / "share" / "hugin" / "logs"
 TAKEOVER_BLOCK_REASON = "Taken over in an interactive session; unblock to hand it back to a worker."
+TRANSIENT_BACKOFF_SECONDS = (60.0, 120.0, 240.0)
 
 
 class WorkerRunner:
@@ -487,15 +493,59 @@ class WorkerRunner:
                 )
             self._notify(f"{card_id} worker started ({card.preset} · {provider})")
 
-            res = backend.start(
-                card,
-                cwd=str(cwd),
-                prompt=prompt,
-                resume=resume,
-                report_path=self.logs_dir / card_id / f"{attempt_id}.turn.json",
-                cancel=cancel,
-                on_pid=partial(self.store.update_worker_run_pid, attempt_id),
-            )
+            res: WorkerRunResult | None = None
+            retry_count = 0
+            while True:
+                try:
+                    res = backend.start(
+                        card,
+                        cwd=str(cwd),
+                        prompt=prompt,
+                        resume=resume,
+                        report_path=self.logs_dir / card_id / f"{attempt_id}.turn.json",
+                        cancel=cancel,
+                        on_pid=partial(self.store.update_worker_run_pid, attempt_id),
+                    )
+                    if res.provider_error.kind == "unknown":
+                        provider_error = classify_provider_error(
+                            f"{res.summary}\n{res.full_stdout}\n{res.full_stderr}\n{res.stderr_tail}"
+                        )
+                        if provider_error.kind != "unknown":
+                            res.provider_error = provider_error
+                except Exception as exc:
+                    provider_error = classify_provider_error(str(exc))
+                    res = WorkerRunResult(
+                        exit_code=1,
+                        commit_sha="non-git",
+                        test_cmd="omp -p --wait-async",
+                        summary=str(exc),
+                        stderr_tail=str(exc),
+                        full_stdout="",
+                        full_stderr=str(exc),
+                        provider_error=provider_error,
+                    )
+
+                if not res.provider_error.retryable or retry_count >= len(TRANSIENT_BACKOFF_SECONDS):
+                    break
+
+                delay = TRANSIENT_BACKOFF_SECONDS[retry_count]
+                retry_count += 1
+                with self._lock:
+                    self.store.append_timeline(
+                        card_id,
+                        kind="ai",
+                        actor=f"{self.adapter.name} Worker",
+                        text=(
+                            f"Transient provider error ({res.provider_error.code}); "
+                            f"retry {retry_count}/{len(TRANSIENT_BACKOFF_SECONDS)} in {int(delay)}s"
+                        ),
+                        trust=TrustLevel.MEDIUM,
+                    )
+                if cancel.wait(delay):
+                    return
+
+            if res is None:
+                return
             out_path, err_path = self._persist_logs(card_id, attempt_id, res.full_stdout, res.full_stderr)
             ovnfs = self.workspaces.ovnfs_for(provider) if resolving else None
             unresolved = ovnfs.list_conflict_files(cwd) if ovnfs else []

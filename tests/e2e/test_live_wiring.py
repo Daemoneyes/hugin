@@ -14,7 +14,13 @@ from typing import Any
 import pytest
 from conftest import ConflictWorkerAdapter, wait_until
 
-from hugin.adapters import MockAdapter, OmpAdapter
+from hugin.adapters import (
+    MockAdapter,
+    OmpAdapter,
+    ProviderErrorInfo,
+    WorkerRunResult,
+    classify_provider_error,
+)
 from hugin.config import (
     RuntimeSettings,
     WorkspaceProviderSpec,
@@ -186,6 +192,116 @@ def test_e2e_worker_failure_marks_failed_then_respawn_and_block_unblock(tmp_path
     c_resumed = store.get_card("HUG-401")
     assert c_resumed is not None and c_resumed.status == CardStatus.NEEDS_REVIEW
     assert c_resumed.blocked_reason == ""
+
+
+def test_provider_error_classification() -> None:
+    assert classify_provider_error("429 Too Many Requests").kind == "transient"
+    assert classify_provider_error("502 Bad Gateway").kind == "transient"
+    assert classify_provider_error("stream closed before finish_reason").kind == "transient"
+    assert classify_provider_error("401 unauthorized: login required").kind == "permanent"
+    assert classify_provider_error("unknown model gpt-unknown").kind == "permanent"
+    assert classify_provider_error("quota exhausted").kind == "permanent"
+
+
+def test_provider_error_transient_retries_without_human_respawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("hugin.runner.TRANSIENT_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+
+    class SequencedAdapter(MockAdapter):
+        def __init__(self) -> None:
+            super().__init__(exit_code=1, summary="mock failure")
+            self.calls = 0
+
+        def run_card(self, card: Any, *, cwd: str, prompt: str, resume: bool = False, on_spawn: Any = None) -> WorkerRunResult:
+            self.calls += 1
+            if self.calls == 1:
+                return WorkerRunResult(
+                    exit_code=1,
+                    commit_sha="bad01",
+                    test_cmd="mock-test",
+                    summary="503 Service Unavailable",
+                    stderr_tail="503 Service Unavailable",
+                    provider_error=ProviderErrorInfo(kind="transient", code="unavailable", retryable=True),
+                )
+            return WorkerRunResult(
+                exit_code=0,
+                commit_sha="good02",
+                test_cmd="mock-test",
+                summary="PASS recovered",
+            )
+
+    store = BoardStore(tmp_path / "retry.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-501", title="Transient retry", status=CardStatus.RUNNING)
+    adapter = SequencedAdapter()
+    runner = WorkerRunner(store=store, adapter=adapter, workspace_dir=tmp_path, logs_dir=tmp_path / "logs")
+
+    runner.dispatch("HUG-501")
+    runner.wait_for("HUG-501", timeout=10.0)
+
+    card = store.get_card("HUG-501")
+    assert adapter.calls == 2
+    assert card is not None and card.status == CardStatus.NEEDS_REVIEW
+
+
+def test_provider_error_max_retries_marks_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("hugin.runner.TRANSIENT_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+
+    class AlwaysTransientAdapter(MockAdapter):
+        def __init__(self) -> None:
+            super().__init__(exit_code=1, summary="mock failure")
+            self.calls = 0
+
+        def run_card(self, card: Any, *, cwd: str, prompt: str, resume: bool = False, on_spawn: Any = None) -> WorkerRunResult:
+            self.calls += 1
+            return WorkerRunResult(
+                exit_code=1,
+                commit_sha="bad01",
+                test_cmd="mock-test",
+                summary="stream closed before finish_reason",
+                stderr_tail="stream closed before finish_reason",
+                provider_error=ProviderErrorInfo(kind="transient", code="stream_closed", retryable=True),
+            )
+
+    store = BoardStore(tmp_path / "retry-exhaust.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-502", title="Retry exhaustion", status=CardStatus.RUNNING)
+    adapter = AlwaysTransientAdapter()
+    runner = WorkerRunner(store=store, adapter=adapter, workspace_dir=tmp_path, logs_dir=tmp_path / "logs")
+
+    runner.dispatch("HUG-502")
+    runner.wait_for("HUG-502", timeout=10.0)
+
+    card = store.get_card("HUG-502")
+    assert adapter.calls == 4
+    assert card is not None and card.status == CardStatus.FAILED
+
+
+def test_provider_error_permanent_fails_immediately(tmp_path: Path) -> None:
+    class PermanentAdapter(MockAdapter):
+        def __init__(self) -> None:
+            super().__init__(exit_code=1, summary="mock failure")
+            self.calls = 0
+
+        def run_card(self, card: Any, *, cwd: str, prompt: str, resume: bool = False, on_spawn: Any = None) -> WorkerRunResult:
+            self.calls += 1
+            return WorkerRunResult(
+                exit_code=1,
+                commit_sha="bad01",
+                test_cmd="mock-test",
+                summary="401 unauthorized: login required",
+                stderr_tail="401 unauthorized: login required",
+                provider_error=ProviderErrorInfo(kind="permanent", code="auth", retryable=False),
+            )
+
+    store = BoardStore(tmp_path / "permanent.sqlite", clock=SimulatedClock())
+    store.create_card(card_id="HUG-503", title="Permanent provider error", status=CardStatus.RUNNING)
+    adapter = PermanentAdapter()
+    runner = WorkerRunner(store=store, adapter=adapter, workspace_dir=tmp_path, logs_dir=tmp_path / "logs")
+
+    runner.dispatch("HUG-503")
+    runner.wait_for("HUG-503", timeout=10.0)
+
+    card = store.get_card("HUG-503")
+    assert adapter.calls == 1
+    assert card is not None and card.status == CardStatus.FAILED
 
 
 def test_router_strict_fail_closed_and_workspace_fallback(tmp_path: Path) -> None:

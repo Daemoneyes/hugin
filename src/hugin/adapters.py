@@ -19,6 +19,58 @@ GIT_PROBE_TIMEOUT_SECONDS = 5.0
 OMP_TURN_REPORT_EXTENSION = Path(__file__).resolve().parents[2] / "integrations" / "omp" / "hugin-turn-report.ts"
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderErrorInfo:
+    kind: str = "unknown"
+    code: str = ""
+    retryable: bool = False
+
+
+def classify_provider_error(text: str) -> ProviderErrorInfo:
+    """Normalize common provider failures into transient or permanent classes."""
+    lowered = text.lower()
+
+    permanent_markers = (
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "login",
+        "unknown model",
+        "model not found",
+        "quota exhausted",
+        "quota has been exhausted",
+        "billing",
+        "invalid api key",
+        "401",
+        "403",
+    )
+    if any(marker in lowered for marker in permanent_markers):
+        code = "quota_exhausted" if "quota" in lowered or "billing" in lowered else "auth"
+        if "unknown model" in lowered or "model not found" in lowered:
+            code = "unknown_model"
+        return ProviderErrorInfo(kind="permanent", code=code, retryable=False)
+
+    transient_markers = (
+        ("429", "rate_limit"),
+        ("too many requests", "rate_limit"),
+        ("rate limit", "rate_limit"),
+        ("502", "bad_gateway"),
+        ("503", "unavailable"),
+        ("504", "gateway_timeout"),
+        ("overloaded", "overloaded"),
+        ("capacity", "capacity"),
+        ("retry budget exhausted", "retry_budget_exhausted"),
+        ("dropped socket", "dropped_socket"),
+        ("stream closed before finish_reason", "stream_closed"),
+        ("provider returned error", "provider_error"),
+    )
+    for marker, code in transient_markers:
+        if marker in lowered:
+            return ProviderErrorInfo(kind="transient", code=code, retryable=True)
+
+    return ProviderErrorInfo(kind="unknown", code="", retryable=False)
+
+
 @dataclass(slots=True)
 class WorkerRunResult:
     exit_code: int
@@ -29,6 +81,7 @@ class WorkerRunResult:
     stderr_tail: str = ""
     full_stdout: str = ""
     full_stderr: str = ""
+    provider_error: ProviderErrorInfo = ProviderErrorInfo()
 
 
 class HarnessAdapter(ABC):
@@ -100,15 +153,17 @@ class MockAdapter(HarnessAdapter):
         resume: bool = False,
         on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
     ) -> WorkerRunResult:
+        stderr = "" if self._exit_code == 0 else "mock failure"
         return WorkerRunResult(
             exit_code=self._exit_code,
             commit_sha=self._commit_sha,
             test_cmd="mock-test",
             summary=self._summary,
             diff_stat="1 file changed",
-            stderr_tail="" if self._exit_code == 0 else "mock failure",
+            stderr_tail="" if self._exit_code == 0 else stderr,
             full_stdout=f"# Mock Report ({card.id})\n{self._summary}\n",
-            full_stderr="" if self._exit_code == 0 else "mock failure\n",
+            full_stderr="" if self._exit_code == 0 else f"{stderr}\n",
+            provider_error=classify_provider_error(f"{self._summary}\n{stderr}"),
         )
 
 
@@ -218,6 +273,7 @@ class OmpAdapter(InteractiveHarnessAdapter):
             stderr_tail="\n".join(stderr_lines[-self._settings.stderr_tail_lines :]),
             full_stdout=stdout,
             full_stderr=stderr,
+            provider_error=classify_provider_error(f"{summary}\n{stdout}\n{stderr}"),
         )
     def run_card(
         self,
