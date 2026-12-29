@@ -11,13 +11,67 @@ import pytest
 from conftest import WAIT_SECONDS, FakeTern, HeldWorkerAdapter
 
 from hugin.adapters import OmpAdapter
-from hugin.config import init_user_config, load_presets
+from hugin.config import RuntimeSettings, init_user_config, load_presets
 from hugin.models import Card, CardStatus
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore, SimulatedClock
 from hugin.workspaces import ResolvedWorkspace, WorkspaceManager
 
 CARD_ID = "HUG-600"
+
+
+def test_worker_timeout_blocks_and_preserves_checkout(tmp_path: Path, held_worker: HeldWorkerAdapter) -> None:
+    clock = SimulatedClock()
+    store = BoardStore(tmp_path / "board.sqlite", clock=clock)
+    store.create_card(card_id=CARD_ID, title="Long task", status=CardStatus.RUNNING)
+    runner = WorkerRunner(
+        store=store,
+        adapter=held_worker,
+        workspace_dir=tmp_path,
+        logs_dir=tmp_path / "logs",
+        settings=RuntimeSettings(worker_timeout_seconds=60.0),
+    )
+
+    assert runner.dispatch(CARD_ID)
+    assert held_worker.spawned.wait(timeout=WAIT_SECONDS)
+    checkout = store.get_card(CARD_ID)
+    assert checkout is not None and checkout.active_checkout_path
+
+    clock.advance(60.0)
+    assert runner.enforce_worker_timeouts() == 1
+    runner.wait_for(CARD_ID, timeout=WAIT_SECONDS)
+
+    timed_out = store.get_card(CARD_ID)
+    assert timed_out is not None
+    assert timed_out.status == CardStatus.BLOCKED
+    assert timed_out.active_checkout_path == checkout.active_checkout_path
+    assert Path(timed_out.active_checkout_path).is_dir()
+    timeline = "\n".join(entry.text for entry in store.list_timeline(CARD_ID))
+    assert "elapsed=60.0s" in timeline
+    assert "limit=60.0s" in timeline
+    assert [run["outcome"] for run in store.list_worker_runs(CARD_ID)] == ["timed_out"]
+
+
+def test_worker_timeout_zero_disables_circuit_breaker(tmp_path: Path, held_worker: HeldWorkerAdapter) -> None:
+    clock = SimulatedClock()
+    store = BoardStore(tmp_path / "board.sqlite", clock=clock)
+    store.create_card(card_id=CARD_ID, title="Long task", status=CardStatus.RUNNING)
+    runner = WorkerRunner(
+        store=store,
+        adapter=held_worker,
+        workspace_dir=tmp_path,
+        logs_dir=tmp_path / "logs",
+        settings=RuntimeSettings(worker_timeout_seconds=0.0),
+    )
+
+    assert runner.dispatch(CARD_ID)
+    assert held_worker.spawned.wait(timeout=WAIT_SECONDS)
+    clock.advance(7200.0)
+
+    assert runner.enforce_worker_timeouts() == 0
+    assert _status(store) == CardStatus.RUNNING
+    runner.block_card(CARD_ID, reason="end of test")
+    runner.wait_for(CARD_ID, timeout=WAIT_SECONDS)
 
 
 def _board(tmp_path: Path, **card_fields: str) -> BoardStore:
