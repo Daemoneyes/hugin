@@ -63,6 +63,7 @@ class WorkerRunner:
         self._lock = threading.Lock()
         # One thread and cancel flag per run; setting the flag voids the run at any stage.
         self._active_runs: dict[str, tuple[threading.Thread, threading.Event]] = {}
+        self._cancel_reasons: dict[str, str] = {}
         self._merges = MergeQueue(self._process_merge)
 
     def _notify(self, toast: str | None) -> None:
@@ -319,8 +320,48 @@ class WorkerRunner:
             self._cancel_run_locked(card_id)
         return self._end_sessions(card_id)
 
-    def _cancel_run_locked(self, card_id: str) -> None:
+    def enforce_worker_timeouts(self) -> int:
+        """Block running cards whose latest active worker run exceeded the wall-clock limit."""
+        limit = self.settings.worker_timeout_seconds
+        if limit <= 0:
+            return 0
+
+        timed_out = 0
+        now = self.store.clock.now()
+        for card in self.store.list_cards(include_archived=False):
+            if card.status != CardStatus.RUNNING:
+                continue
+            active_runs = [
+                run
+                for run in self.store.list_worker_runs(card.id)
+                if run["finished_at"] is None and str(run["outcome"]) == "running"
+            ]
+            if not active_runs:
+                continue
+            latest = max(active_runs, key=lambda run: float(run["started_at"]))
+            elapsed = max(0.0, now - float(latest["started_at"]))
+            if elapsed < limit:
+                continue
+
+            reason = (
+                f"Worker circuit breaker timed out: elapsed={elapsed:.1f}s, "
+                f"limit={limit:.1f}s"
+            )
+            with self._lock:
+                current = self.store.get_card(card.id)
+                if current is None or current.status != CardStatus.RUNNING:
+                    continue
+                self.store.block_card(card.id, reason=reason)
+                self._cancel_run_locked(card.id, reason="timed_out")
+            stopped = self._end_sessions(card.id)
+            if stopped:
+                self._notify(f"{card.id} worker timed out and was stopped")
+            timed_out += 1
+        return timed_out
+
+    def _cancel_run_locked(self, card_id: str, reason: str = "stopped") -> None:
         """Void the card's in-flight run (caller holds `_lock`)."""
+        self._cancel_reasons[card_id] = reason
         run = self._active_runs.get(card_id)
         if run is not None:
             run[1].set()
@@ -462,10 +503,11 @@ class WorkerRunner:
             # Checked and applied atomically so a late result never overwrites a stop or a human hold.
             with self._lock:
                 if cancel.is_set():
+                    outcome = self._cancel_reasons.pop(card_id, "stopped")
                     self.store.finish_worker_run(
                         attempt_id,
                         exit_code=res.exit_code,
-                        outcome="stopped",
+                        outcome=outcome,
                         output_path=out_path,
                         stderr_path=err_path,
                     )
@@ -649,7 +691,8 @@ class WorkerRunner:
         return handoff
 
     def dispatch_unclaimed_running_cards(self) -> int:
-        """Pick up cards set to running externally (e.g. via MCP or dependency unlock)."""
+        """Enforce per-run timeouts, then pick up cards set to running externally."""
+        self.enforce_worker_timeouts()
         return sum(
             self.dispatch(card.id)
             for card in self.store.list_cards(include_archived=False)
