@@ -107,6 +107,85 @@ def test_e2e_report_is_shown_once_collapsed_expanded_and_raw(tmp_path: Path) -> 
     assert "MARKER" not in timeline and "Ready for review: ok" in timeline
 
 
+_DECISION_SCENARIO = """
+(async () => {
+  await refreshState();
+  await settle();
+  process.stdout.write(JSON.stringify({detail: elements.detailPane.innerHTML}));
+})();
+"""
+
+
+def test_e2e_decision_cards_render_fields_pills_and_ack_highlight(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard script")
+    script = DASHBOARD_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    runner = tmp_path / "dashboard_decisions.js"
+    runner.write_text(_HARNESS + script + _DECISION_SCENARIO, encoding="utf-8")
+    card = {
+        "id": "HUG-1",
+        "title": "Review decisions",
+        "priority": "P1",
+        "status": "needs_review",
+        "preset": "standard",
+        "isolation": "ovnfs_mergeable",
+        "updated_at": 1.0,
+        "timeline": [],
+        "decisions": [
+            {
+                "category": "behavior_boundary",
+                "choice": "Keep the existing API",
+                "alternatives": "Introduce a new endpoint",
+                "reason": "Avoids a broad migration",
+                "risk": "Legacy callers may remain",
+                "needs_human_ack": True,
+            },
+            {
+                "category": "reuse_vs_new",
+                "choice": "Reuse the current card",
+                "alternatives": "Create another sub-card",
+                "reason": "The UI owns rendering",
+                "risk": "Low",
+                "needs_human_ack": False,
+            },
+        ],
+        "result": {
+            "failed": False,
+            "exit_code": 0,
+            "commit_sha": "abc1234",
+            "test_cmd": "pytest -q",
+            "summary": "SUMMARY-LINE",
+        },
+    }
+    state = {"cards": [card], "presets": [], "prompts": [], "isolations": [], "dnd_mode": False}
+
+    proc = subprocess.run(
+        [node, str(runner)],
+        input=json.dumps({"state": state, "report": {"ok": True, "content": "", "html": ""}}),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=NODE_TIMEOUT_SECONDS,
+    )
+    assert proc.returncode == 0, proc.stderr
+    detail = json.loads(proc.stdout)["detail"]
+
+    assert "Decisions &amp; Tradeoffs (2)" in detail
+    assert '<code>D1</code>' in detail
+    assert '<code>D2</code>' in detail
+    assert "behavior_boundary" in detail
+    assert "reuse_vs_new" in detail
+    assert "Keep the existing API" in detail
+    assert "Introduce a new endpoint" in detail
+    assert "Avoids a broad migration" in detail
+    assert "Legacy callers may remain" in detail
+    assert "decision-card needs-ack" in detail
+    assert "ack req" in detail
+    assert "ok" in detail
+    assert "<table" not in detail
+
+
 _SCENARIO_MARKDOWN = """
 (async () => {
   await refreshState();
