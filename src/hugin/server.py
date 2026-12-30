@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import queue
+import sys
 import threading
 import time
+import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -93,15 +95,23 @@ class HuginHTTPServer(ThreadingHTTPServer):
         maint_every = max(10.0, self.settings.maintenance_interval_seconds)
         while not self._stop_event.wait(poll):
             if self.runner is not None:
-                dispatched = self.runner.dispatch_unclaimed_running_cards()
-                if dispatched > 0:
-                    self.broadcast("state", {"toast": f"Dispatched {dispatched} queued card(s)"})
+                try:
+                    dispatched = self.runner.dispatch_unclaimed_running_cards()
+                    if dispatched > 0:
+                        self.broadcast("state", {"toast": f"Dispatched {dispatched} queued card(s)"})
+                except Exception:
+                    print("[hugin-scheduler] dispatch tick failed:", file=sys.stderr)
+                    traceback.print_exc(file=sys.stderr)
             now = time.monotonic()
             if now - last_maint >= maint_every:
                 last_maint = now
-                res = self.store.run_maintenance(self.settings)
-                if res["archived_done"] > 0 or res["dimmed_blocked"] > 0:
-                    self.broadcast("state", {"toast": None})
+                try:
+                    res = self.store.run_maintenance(self.settings)
+                    if res["archived_done"] > 0 or res["dimmed_blocked"] > 0:
+                        self.broadcast("state", {"toast": None})
+                except Exception:
+                    print("[hugin-scheduler] maintenance tick failed:", file=sys.stderr)
+                    traceback.print_exc(file=sys.stderr)
 
     def server_close(self) -> None:
         self._stop_event.set()
