@@ -77,6 +77,8 @@ class RuntimeSettings:
     worker_timeout_seconds: float = 3600.0
     notify_cmd: str = ""
     preset_escalation: list[str] = field(default_factory=lambda: ["cheap", "standard", "deep"])
+    max_children_per_parent: int = 8
+    max_concurrent_workers: int = 4
     review: ReviewSettings = field(default_factory=ReviewSettings)
     decision: DecisionSettings = field(default_factory=DecisionSettings)
 
@@ -85,6 +87,9 @@ class RuntimeSettings:
             raise ValueError(
                 f"session_backend must be one of {SESSION_BACKEND_CHOICES}, got {self.session_backend!r}"
             )
+        for name in ("max_children_per_parent", "max_concurrent_workers"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
 
 
 @dataclass(slots=True)
@@ -138,7 +143,7 @@ def init_user_config(config_dir: Path | None = None, *, overwrite: bool = False)
     return copied
 
 
-def _resolve_file(rel_path: str, config_dir: Path | None) -> Path | None:
+def resolve_config_file(rel_path: str, config_dir: Path | None) -> Path | None:
     if config_dir is not None:
         candidate = config_dir / rel_path
         if candidate.exists():
@@ -154,7 +159,7 @@ def _resolve_file(rel_path: str, config_dir: Path | None) -> Path | None:
 
 def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
     defaults = RuntimeSettings()
-    path = _resolve_file("hugin.toml", config_dir)
+    path = resolve_config_file("hugin.toml", config_dir)
     if path is None:
         return defaults
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -199,11 +204,13 @@ def load_settings(config_dir: Path | None = None) -> RuntimeSettings:
         worker_timeout_seconds=float(raw.get("worker_timeout_seconds", defaults.worker_timeout_seconds)),
         notify_cmd=str(raw.get("notify_cmd", defaults.notify_cmd)),
         preset_escalation=[str(x) for x in raw.get("preset_escalation", defaults.preset_escalation)],
+        max_children_per_parent=int(raw.get("max_children_per_parent", defaults.max_children_per_parent)),
+        max_concurrent_workers=int(raw.get("max_concurrent_workers", defaults.max_concurrent_workers)),
     )
 
 
 def load_workspaces_config(config_dir: Path | None = None) -> WorkspacesConfig:
-    path = _resolve_file("workspaces.toml", config_dir)
+    path = resolve_config_file("workspaces.toml", config_dir)
     if path is None:
         return WorkspacesConfig(
             fallback_order=["ovnfs", "git_worktree", "direct"],
@@ -231,7 +238,7 @@ def load_workspaces_config(config_dir: Path | None = None) -> WorkspacesConfig:
 
 
 def load_presets(config_dir: Path | None = None) -> dict[str, PresetSpec]:
-    path = _resolve_file("presets.toml", config_dir)
+    path = resolve_config_file("presets.toml", config_dir)
     if path is None:
         return {
             "cheap": PresetSpec(
@@ -278,7 +285,7 @@ def load_presets(config_dir: Path | None = None) -> dict[str, PresetSpec]:
 
 
 def load_prompt_text(prompt_rel_path: str, config_dir: Path | None = None) -> str:
-    path = _resolve_file(prompt_rel_path, config_dir)
+    path = resolve_config_file(prompt_rel_path, config_dir)
     if path is None:
         return ""
     return path.read_text(encoding="utf-8").strip()

@@ -14,7 +14,7 @@ import pytest
 from conftest import ConflictWorkerAdapter, FakeOvnfs, wait_until
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from hugin.config import WorkspaceProviderSpec, WorkspacesConfig
+from hugin.config import RuntimeSettings, WorkspaceProviderSpec, WorkspacesConfig
 from hugin.mcp_server import serve_mcp_stdio
 from hugin.models import (
     CARD_ID_ENV,
@@ -769,3 +769,87 @@ def then_prompt_sibling(ctx: OrchCtx, card_id: str, sib_id: str) -> None:
 def then_prompt_omits(ctx: OrchCtx, card_id: str) -> None:
     assert "RAW TRANSCRIPT SECRET" not in ctx.last_prompt
     assert "Approved & dispatched" not in ctx.last_prompt
+
+
+@when(parsers.parse("the worker creates {count:d} children"))
+def when_worker_fans_out(ctx: OrchCtx, count: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    for index in range(count):
+        resp = _call_mcp(
+            ctx.store,
+            "board_create_card",
+            {"title": f"child {index}"},
+            monkeypatch=monkeypatch,
+            card_id_env=ctx.mcp_env[CARD_ID_ENV],
+        )
+        assert "error" not in resp, resp
+
+
+@then("creating one more child is rejected naming max_children_per_parent")
+def then_fan_out_capped(ctx: OrchCtx, monkeypatch: pytest.MonkeyPatch) -> None:
+    resp = _call_mcp(
+        ctx.store,
+        "board_create_card",
+        {"title": "one too many"},
+        monkeypatch=monkeypatch,
+        card_id_env=ctx.mcp_env[CARD_ID_ENV],
+    )
+    assert "max_children_per_parent=8" in resp["error"]["message"]
+
+
+@then(parsers.parse('card "{card_id}" has exactly {count:d} children'))
+def then_child_count(ctx: OrchCtx, card_id: str, count: int) -> None:
+    assert sum(c.parent_id == card_id for c in ctx.store.list_cards()) == count
+
+
+@given(parsers.parse("{count:d} running cards and a worker runner whose turns are held open"))
+def given_held_runner(ctx: OrchCtx, count: int) -> None:
+    for index in range(count):
+        ctx.store.create_card(card_id=f"HUG-37{index}", title=f"Queued {index}", status=CardStatus.RUNNING)
+    adapter = ConflictWorkerAdapter(ctx.store, script=["hold"] * count, resolved_text="")
+    ctx.adapter = adapter
+    ctx.runner = WorkerRunner(
+        store=ctx.store,
+        adapter=adapter,
+        workspace_dir=ctx.main,
+        logs_dir=ctx.tmp_path / "logs",
+        settings=RuntimeSettings(session_backend="subprocess"),
+    )
+    # The scripted double reports the mock workspace, so no checkout tool is involved.
+    adapter.name = "mock"
+
+
+@when("the scheduler ticks")
+def when_scheduler_ticks(ctx: OrchCtx) -> None:
+    assert ctx.runner is not None
+    assert ctx.runner.dispatch_unclaimed_running_cards() == 4
+
+
+@then(parsers.parse("exactly {active:d} workers are active and {queued:d} running cards stay queued"))
+def then_capped(ctx: OrchCtx, active: int, queued: int) -> None:
+    assert ctx.runner is not None and ctx.adapter is not None
+    wait_until(lambda: len(ctx.adapter.prompts) == active)  # type: ignore[union-attr]
+    assert ctx.runner.dispatch_unclaimed_running_cards() == 0
+    runs = ctx.store.list_worker_runs()
+    assert len(runs) == active
+    waiting = {c.id for c in ctx.store.list_cards() if c.status == CardStatus.RUNNING}
+    assert len(waiting - {str(r["card_id"]) for r in runs}) == queued
+
+
+@when("the held turns finish and the scheduler ticks again")
+def when_release_and_tick(ctx: OrchCtx) -> None:
+    assert ctx.runner is not None and ctx.adapter is not None
+    ctx.adapter.release.set()
+
+    def _drained() -> bool:
+        assert ctx.runner is not None
+        ctx.runner.dispatch_unclaimed_running_cards()
+        return all(c.status != CardStatus.RUNNING for c in ctx.store.list_cards())
+
+    wait_until(_drained)
+
+
+@then("every card has had exactly one worker turn")
+def then_one_turn_each(ctx: OrchCtx) -> None:
+    ran = sorted(str(r["card_id"]) for r in ctx.store.list_worker_runs())
+    assert ran == sorted(c.id for c in ctx.store.list_cards())
+

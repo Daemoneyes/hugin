@@ -14,12 +14,13 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
+from hugin.card_types import card_type_for
 from hugin.config import DecisionSettings, ReviewSettings
 from hugin.models import (
     MERGE_RESOLVE_ATTEMPTS,
-    REVIEW_PLAYBOOK,
     Card,
     TrustLevel,
     format_card_decisions,
@@ -176,7 +177,9 @@ class LifecycleDecider:
         decision_settings: DecisionSettings | None = None,
         review_settings: ReviewSettings | None = None,
         client: DecisionClient | None = None,
+        config_dir: Path | None = None,
     ) -> None:
+        self.config_dir = config_dir
         self.decision_settings = decision_settings or DecisionSettings()
         self.review_settings = review_settings or ReviewSettings()
         if client is not None:
@@ -219,8 +222,11 @@ class LifecycleDecider:
         rev = self.review_settings
         if rev.mode == "off" or not rev.primary_model:
             return LifecycleOutcome("self_review", "fast_path", "review disabled")
-        if card.isolation == "ephemeral" or card.inject_prompt == REVIEW_PLAYBOOK or card.parent_id is not None:
+        if card.isolation == "ephemeral" or card.parent_id is not None:
             return LifecycleOutcome("self_review", "fast_path", "ephemeral or sub-card")
+        spec = card_type_for(card.inject_prompt, self.config_dir, review_playbook=rev.playbook)
+        if not spec.auto_review_eligible:
+            return LifecycleOutcome("self_review", "fast_path", f"{spec.name} cards are not auto-reviewed")
         if diff_lines == 0 and diff_files == 0:
             return LifecycleOutcome("self_review", "fast_path", "no diff to review")
         if rev.mode == "on_demand":

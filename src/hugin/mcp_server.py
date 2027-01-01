@@ -8,7 +8,8 @@ import sys
 from typing import Any, TextIO
 
 from hugin.adapters import build_handoff_brief
-from hugin.config import load_presets, load_prompt_text
+from hugin.card_types import card_type_for
+from hugin.config import load_presets, load_prompt_text, load_settings
 from hugin.decision import check_trust_redline
 from hugin.models import (
     CARD_ID_ENV,
@@ -37,7 +38,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Create a new ticket card (optional 1-level parent_id and fan-in depends_on_ids). "
             "When invoked by a worker (HUGIN_CARD_ID set), parent_id is forced to the worker card, "
-            "origin becomes agent_derived/medium, and only isolated ephemeral children may auto_start. "
+            "origin becomes agent_derived/medium, only isolated ephemeral children may auto_start, "
+            "and the number of children per card is capped (max_children_per_parent). "
             "NEVER use it to ask for human approval; use card_request_decision for that."
         ),
         "inputSchema": {
@@ -52,13 +54,17 @@ TOOLS: list[dict[str, Any]] = [
                 "parent_id": {"type": "string"},
                 "depends_on_ids": {"type": "array", "items": {"type": "string"}},
                 "origin": {"type": "string"},
-                "preset": {"type": "string", "description": "A preset name from presets.toml."},
+                "preset": {"type": "string", "description": "A preset name from presets.toml; defaults by playbook."},
                 "model_override": {"type": "string", "description": "Explicit --model ID overriding preset."},
                 "inject_prompt": {
                     "type": "string",
                     "description": "Playbook file such as prompts/implement.md. Task text goes in description.",
                 },
-                "isolation": {"type": "string", "enum": [*ISOLATION_MODES, *LEGACY_ISOLATION_MAP]},
+                "isolation": {
+                    "type": "string",
+                    "enum": [*ISOLATION_MODES, *LEGACY_ISOLATION_MAP],
+                    "description": "Defaults by playbook.",
+                },
                 "auto_start": {"type": "boolean"},
             },
             "required": ["title"],
@@ -105,8 +111,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "card_submit_evidence",
         "description": (
             "Submit deterministic test/commit evidence with optional structured decisions. "
-            "Mergeable cards with unmerged checkouts, ephemeral research cards, and decisions flagged "
-            "needs_human_ack stay in needs_review until human review or merge."
+            "Mergeable cards with unmerged checkouts, research/orchestrate/RCA/review/verifier cards, and "
+            "decisions flagged needs_human_ack stay in needs_review until human review or merge."
         ),
         "inputSchema": {
             "type": "object",
@@ -165,18 +171,19 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _card_config(args: dict[str, Any]) -> tuple[str, str, str]:
-    preset = str(args.get("preset", "standard"))
-    presets = load_presets()
-    if preset not in presets:
-        raise ValueError(f"unknown preset {preset!r}; expected one of {', '.join(presets)}")
+def _card_config(args: dict[str, Any], *, review_playbook: str) -> tuple[str, str, str]:
     playbook = str(args.get("inject_prompt", DEFAULT_PLAYBOOK))
     if not (is_playbook_path(playbook) and load_prompt_text(playbook)):
         raise ValueError(
             f"inject_prompt must name an existing playbook such as {DEFAULT_PLAYBOOK}; "
             "put task instructions in description"
         )
-    isolation = normalize_isolation(str(args.get("isolation", "mergeable")))
+    spec = card_type_for(playbook, review_playbook=review_playbook)
+    preset = str(args.get("preset", spec.preset))
+    presets = load_presets()
+    if preset not in presets:
+        raise ValueError(f"unknown preset {preset!r}; expected one of {', '.join(presets)}")
+    isolation = normalize_isolation(str(args.get("isolation", spec.isolation)))
     return preset, playbook, isolation
 
 
@@ -189,10 +196,13 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         unknown = args.keys() - schema["properties"].keys()
         if unknown:
             raise ValueError(f"unknown arguments: {', '.join(sorted(unknown))}")
-        preset, playbook, isolation = _card_config(args)
+        settings = load_settings()
+        preset, playbook, isolation = _card_config(args, review_playbook=settings.review.playbook)
         title = str(args["title"])
         own_card_id = os.environ.get(CARD_ID_ENV)
+        max_siblings: int | None = None
         if own_card_id:
+            max_siblings = settings.max_children_per_parent
             requested_parent = args.get("parent_id")
             if requested_parent is not None and str(requested_parent) != own_card_id:
                 raise ValueError(
@@ -227,6 +237,7 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             model_override=str(args.get("model_override", "")),
             inject_prompt=playbook,
             isolation=isolation,
+            max_siblings=max_siblings,
         )
         return {"card": card.to_dict()}
     if name == "board_get_card":

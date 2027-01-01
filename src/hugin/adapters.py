@@ -10,8 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from hugin.card_types import card_type_for
 from hugin.config import PresetSpec, RuntimeSettings, load_presets, load_settings
-from hugin.models import CARD_ID_ENV, REVIEW_PLAYBOOK, Card, HandoffBrief, TrustLevel
+from hugin.models import CARD_ID_ENV, Card, HandoffBrief, TrustLevel
 from hugin.report import summary_line
 from hugin.store import BoardStore
 
@@ -191,10 +192,6 @@ def _git_diff_stat(cwd: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def _is_readonly_review_card(card: Card, review_playbook: str = REVIEW_PLAYBOOK) -> bool:
-    return card.isolation == "ephemeral" and card.inject_prompt in (REVIEW_PLAYBOOK, review_playbook)
-
-
 class OmpAdapter(InteractiveHarnessAdapter):
     name = "omp"
 
@@ -236,13 +233,17 @@ class OmpAdapter(InteractiveHarnessAdapter):
             f"--plan={spec.plan_model}",
         ]
 
+    def _tool_flags(self, card: Card) -> list[str]:
+        """Restrict the worker to its card type's tool allow-list."""
+        spec = card_type_for(card.inject_prompt, self._config_dir, review_playbook=self._settings.review.playbook)
+        return ["--no-tools", f"--tools={','.join(spec.tools)}"] if spec.tools else []
+
     def _session_flag(self, card: Card, resume: bool) -> str:
         return f"--resume={card.session_id}" if resume else f"--session-id={card.session_id}"
 
     def build_command(self, card: Card, *, cwd: str, prompt: str, resume: bool = False) -> list[str]:
         cmd = ["omp", "-p", "--wait-async", self._session_flag(card, resume)]
-        if _is_readonly_review_card(card, self._settings.review.playbook):
-            cmd.extend(["--no-tools", "--tools=read,grep,glob"])
+        cmd.extend(self._tool_flags(card))
         cmd.extend(self._model_flags(card))
         cmd.extend(self._extra_args)
         cmd.append(prompt)
@@ -252,17 +253,12 @@ class OmpAdapter(InteractiveHarnessAdapter):
         return ["omp", f"--resume={card.session_id}", *self._model_flags(card)]
 
     def session_command(self, card: Card, *, prompt: str, resume: bool, report_path: Path) -> list[str]:
-        extra = (
-            ["--no-tools", "--tools=read,grep,glob"]
-            if _is_readonly_review_card(card, self._settings.review.playbook)
-            else []
-        )
         return [
             "env",
             f"{CARD_ID_ENV}={card.id}",
             shutil.which("omp") or "omp",
             self._session_flag(card, resume),
-            *extra,
+            *self._tool_flags(card),
             *self._model_flags(card),
             f"--extension={OMP_TURN_REPORT_EXTENSION}",
             f"--hugin-turn-report={report_path}",

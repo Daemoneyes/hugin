@@ -15,8 +15,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from hugin.adapters import build_handoff_brief
+from hugin.card_types import load_card_types
 from hugin.config import RuntimeSettings, load_presets, load_settings
-from hugin.models import MERGE_RESOLVE_ATTEMPTS, Card, CardStatus, Priority, TrustLevel
+from hugin.models import DEFAULT_PLAYBOOK, MERGE_RESOLVE_ATTEMPTS, Card, CardStatus, Priority, TrustLevel
 from hugin.notifications import notify_human
 from hugin.report import render_markdown, result_view
 from hugin.runner import WorkerRunner
@@ -37,20 +38,16 @@ DASHBOARD_CSP = (
 )
 DASHBOARD_HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 
-DEFAULT_PROMPTS = [
-    ("prompts/rca.md", "prompts/rca.md (RCA · Full workspace + observability)"),
-    ("prompts/implement.md", "prompts/implement.md (Implementation / Fix)"),
-    ("prompts/orchestrate.md", "prompts/orchestrate.md (Lead Orchestrator · 1-level decomposition + fan-in)"),
-    ("prompts/draft.md", "prompts/draft.md (Fast Draft / Spike)"),
-    ("prompts/review.md", "prompts/review.md (Defensive Review / Risk Audit)"),
-    ("prompts/research.md", "prompts/research.md (Technical Research / Options Comparison)"),
-]
-
 DEFAULT_ISOLATIONS = [
     ("ephemeral", "ephemeral (isolated · auto-clean after Done)"),
     ("mergeable", "mergeable (isolated · reviewable merge)"),
     ("direct", "direct (run on host · no CoW isolation)"),
 ]
+
+
+def prompt_options(config_dir: Path | None = None) -> list[tuple[str, str]]:
+    """Playbook choices of the dashboard, one per card type."""
+    return [(spec.playbook, f"{spec.playbook} ({spec.label})") for spec in load_card_types(config_dir).values()]
 
 
 def _is_allowed_origin(origin_header: str | None) -> bool:
@@ -172,7 +169,7 @@ class HuginHTTPServer(ThreadingHTTPServer):
             "review_models": list(self.settings.review.models),
             "cards": [self._card_view(c) for c in self.store.list_cards(include_archived=False)],
             "presets": [[p.name, p.label] for p in preset_specs.values()],
-            "prompts": DEFAULT_PROMPTS,
+            "prompts": prompt_options(self.config_dir),
             "isolations": DEFAULT_ISOLATIONS,
             "projects": [project.to_dict() for project in self.store.list_projects()],
             "merge_attempts": MERGE_RESOLVE_ATTEMPTS,
@@ -304,10 +301,10 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                     project_prefix=str(body["project_prefix"]) if body.get("project_prefix") is not None else None,
                     priority=Priority(str(body.get("priority", "P1"))),
                     status=CardStatus(str(body.get("status", "awaiting_approval"))),
-                    preset=str(body.get("preset", "standard")),
+                    preset=body.get("preset"),
                     model_override=str(body.get("model_override", "")),
-                    inject_prompt=str(body.get("inject_prompt", "prompts/implement.md")),
-                    isolation=str(body.get("isolation", "mergeable")),
+                    inject_prompt=str(body.get("inject_prompt", DEFAULT_PLAYBOOK)),
+                    isolation=body.get("isolation"),
                 )
                 extra_resp["card"] = card.to_dict()
                 self.server.broadcast("state", {"toast": f"Created {card.id}"})
@@ -322,7 +319,8 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                 )
                 self.server.broadcast("state", {"toast": f"{cid} approved"})
                 if self.server.runner is not None:
-                    self.server.runner.dispatch(cid)
+                    # Goes through the scheduler so approvals respect max_concurrent_workers.
+                    self.server.runner.dispatch_unclaimed_running_cards()
             elif path == "/api/reject":
                 cid = str(body["card_id"])
                 if self.server.runner is not None:

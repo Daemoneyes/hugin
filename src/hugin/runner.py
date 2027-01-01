@@ -86,6 +86,7 @@ class WorkerRunner:
             decision_settings=self.settings.decision,
             review_settings=self.settings.review,
             client=decision_client,
+            config_dir=config_dir,
         )
         self._lock = threading.Lock()
         self._active_runs: dict[str, tuple[threading.Thread, threading.Event]] = {}
@@ -970,9 +971,15 @@ class WorkerRunner:
         return handoff
 
     def dispatch_unclaimed_running_cards(self) -> int:
+        """Start queued running cards, oldest first, up to `max_concurrent_workers` active threads."""
         self.enforce_worker_timeouts()
-        return sum(
-            self.dispatch(card.id)
-            for card in self.store.list_cards(include_archived=False)
-            if card.status == CardStatus.RUNNING
-        )
+        running = [c for c in self.store.list_cards(include_archived=False) if c.status == CardStatus.RUNNING]
+        dispatched = 0
+        with self._lock:
+            active = sum(thread.is_alive() for thread, _ in self._active_runs.values())
+            free = self.settings.max_concurrent_workers - active
+            for card in running:
+                if dispatched >= free:
+                    break
+                dispatched += self._dispatch_locked(card.id, False, None, False, "")
+        return dispatched

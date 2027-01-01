@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from hugin.card_types import card_type_for
+
 # Environment variable naming the card a worker process (and its MCP server) belongs to.
 CARD_ID_ENV = "HUGIN_CARD_ID"
 DEFAULT_PLAYBOOK = "prompts/implement.md"
@@ -19,15 +21,6 @@ LEGACY_ISOLATION_MAP = {
     "host_direct": "direct",
 }
 _PLAYBOOK_PATH = re.compile(r"prompts/[\w.-]+\.md")
-_PLAYBOOK_KINDS = {
-    "prompts/research.md": "SPIKE",
-    "prompts/orchestrate.md": "SPIKE",
-    DEFAULT_PLAYBOOK: "FEAT",
-    "prompts/rca.md": "RCA",
-    REVIEW_PLAYBOOK: "REVIEW",
-    "prompts/draft.md": "CHORE",
-}
-_FALLBACK_KIND = "FEAT"
 _BUG_TITLE = re.compile(r"\b(?:fix(?:es|ed)?|bug(?:s|fix(?:es)?)?|hotfix)\b", re.IGNORECASE)
 # Conflict-resolution turns a worker gets (the second on a stronger preset) before a human is asked.
 MERGE_RESOLVE_ATTEMPTS = 2
@@ -380,7 +373,7 @@ class Card:
         """Display tag derived from the playbook; a fix or bug title turns implementation work into BUG."""
         if self.inject_prompt == DEFAULT_PLAYBOOK and _BUG_TITLE.search(self.title):
             return "BUG"
-        return _PLAYBOOK_KINDS.get(self.inject_prompt, _FALLBACK_KIND)
+        return card_type_for(self.inject_prompt).name
 
     def to_dict(self, timeline: list[TimelineEntry] | None = None) -> dict[str, Any]:
         return {

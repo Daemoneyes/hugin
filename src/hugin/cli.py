@@ -363,7 +363,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "serve":
-        store = BoardStore(args.db, project_id=args.project_id, project_prefix=args.project_prefix)
+        store = BoardStore(
+            args.db, project_id=args.project_id, project_prefix=args.project_prefix, config_dir=args.config_dir
+        )
         adapter = OmpAdapter(live=args.live, config_dir=args.config_dir)
         runner = WorkerRunner(
             store=store,

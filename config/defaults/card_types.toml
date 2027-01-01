@@ -1,0 +1,91 @@
+# Hugin card types. A card's type is selected by its playbook (inject_prompt); unknown playbooks are FEAT.
+# Override with ~/.config/hugin/card_types.toml (restart hugin processes after editing).
+#
+#   preset, isolation       defaults for new cards that do not name them (preset defaults to "standard")
+#   tool_policy             a key of [tool_policies]
+#   hold_in_review          passing AI evidence stops in needs_review instead of done
+#   auto_review_eligible    review.mode = "auto" may spawn a Review child card
+#   allow_spawn_children    declared for orchestration; not enforced yet
+#   ui_template             declared for the dashboard; not consumed yet
+
+# Tool allow-list per policy. "full" is unrestricted and is the only policy that may be empty.
+[tool_policies]
+full = []
+readonly = ["read", "grep", "glob"]
+verify_only = ["read", "grep", "glob", "bash"]
+
+[card_types.SPIKE]
+playbook = "prompts/research.md"
+label = "Technical Research / Options Comparison"
+preset = "deep"
+isolation = "ephemeral"
+tool_policy = "full"
+hold_in_review = true
+allow_spawn_children = false
+auto_review_eligible = false
+ui_template = "spike"
+
+[card_types.ORCH]
+playbook = "prompts/orchestrate.md"
+label = "Lead Orchestrator · 1-level decomposition + fan-in"
+preset = "deep"
+isolation = "ephemeral"
+tool_policy = "full"
+hold_in_review = true
+allow_spawn_children = true
+auto_review_eligible = false
+ui_template = "orch"
+
+[card_types.FEAT]
+playbook = "prompts/implement.md"
+label = "Implementation / Fix"
+preset = "standard"
+isolation = "mergeable"
+tool_policy = "full"
+hold_in_review = false
+allow_spawn_children = false
+auto_review_eligible = true
+ui_template = "code"
+
+[card_types.CHORE]
+playbook = "prompts/draft.md"
+label = "Fast Draft / Spike"
+preset = "cheap"
+isolation = "mergeable"
+tool_policy = "full"
+hold_in_review = false
+allow_spawn_children = false
+auto_review_eligible = false
+ui_template = "code"
+
+[card_types.RCA]
+playbook = "prompts/rca.md"
+label = "RCA · Full workspace + observability"
+preset = "standard"
+isolation = "ephemeral"
+tool_policy = "full"
+hold_in_review = true
+allow_spawn_children = false
+auto_review_eligible = false
+ui_template = "rca"
+
+[card_types.REVIEW]
+playbook = "prompts/review.md"
+label = "Defensive Review / Risk Audit"
+isolation = "ephemeral"
+tool_policy = "readonly"
+hold_in_review = true
+allow_spawn_children = false
+auto_review_eligible = false
+ui_template = "review"
+
+[card_types.VERIFIER]
+playbook = "prompts/verifier.md"
+label = "Independent Verification (run gates, no edits)"
+preset = "standard"
+isolation = "ephemeral"
+tool_policy = "verify_only"
+hold_in_review = true
+allow_spawn_children = false
+auto_review_eligible = false
+ui_template = "review"
