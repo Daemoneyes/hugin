@@ -5,11 +5,11 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     Given Tern is available
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
-    Then a Tern session "hugin-hug-1" runs the worker in the card workspace and is kept open
+    Then a Tern session "hug/fix-race--HUG-1" runs the worker in the card workspace and is kept open
     When the Tern worker finishes its turn with "all tests pass"
     Then card "HUG-1" is "needs_review"
     And the persisted report of "HUG-1" contains "all tests pass"
-    And the Tern session "hugin-hug-1" is still open
+    And the Tern session "hug/fix-race--HUG-1" is still open
 
   Scenario: Takeover focuses the live session without stopping the worker
     Given Tern is available
@@ -17,7 +17,7 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     When the card "HUG-1" is dispatched
     And the human takes over "HUG-1"
     Then the takeover mode is "tern_focused"
-    And the Tern session "hugin-hug-1" is focused and was never killed
+    And the Tern session "hug/fix-race--HUG-1" is focused and was never killed
     And card "HUG-1" is "running"
     When the Tern worker finishes its turn with "done after takeover"
     Then card "HUG-1" is "needs_review"
@@ -31,7 +31,7 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     Then the takeover mode is "tern_focused"
     And card "HUG-1" is "running"
     When the human blocks "HUG-1"
-    Then the Tern session "hugin-hug-1" is closed
+    Then the Tern session "hug/fix-race--HUG-1" is closed
 
   Scenario Outline: Without Tern the same card completes headlessly
     Given Tern is <tern>
@@ -51,7 +51,7 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     Given Tern is available
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
-    And the Tern session "hugin-hug-1" is closed by the human
+    And the Tern session "hug/fix-race--HUG-1" is closed by the human
     Then card "HUG-1" is "blocked"
 
   Scenario: A worker process that exits before finishing a turn fails the card
@@ -82,20 +82,20 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
     And the human blocks "HUG-1"
-    Then the Tern session "hugin-hug-1" is closed
+    Then the Tern session "hug/fix-race--HUG-1" is closed
     And card "HUG-1" is "blocked"
     When the human unblocks "HUG-1" with "schema merged"
-    Then the Tern session "hugin-hug-1" resumes the harness session with "schema merged"
+    Then the Tern session "hug/fix-race--HUG-1" resumes the harness session with "schema merged"
 
   Scenario: Takeover of an ended session reopens the harness session
     Given Tern is available
     And a running card "HUG-1"
     When the card "HUG-1" is dispatched
     And the Tern worker finishes its turn with "first pass"
-    And the human closes the Tern session "hugin-hug-1" after review
+    And the human closes the Tern session "hug/fix-race--HUG-1" after review
     And the human takes over "HUG-1"
     Then the takeover mode is "tern_opened"
-    And the Tern session "hugin-hug-1" resumes the harness session
+    And the Tern session "hug/fix-race--HUG-1" resumes the harness session
 
   Scenario: Takeover of a headless worker holds the card until the human hands it back
     Given Tern is absent
@@ -106,3 +106,17 @@ Feature: Card workers live in visible terminal sessions with a headless fallback
     And the headless worker was stopped
     And card "HUG-1" is "blocked"
     And the scheduler does not dispatch "HUG-1" again
+
+  Scenario: A session named by an earlier release still belongs to its card
+    Given Tern is available
+    And a running card "HUG-1"
+    And a Tern session "hugin-hug-1" left by an earlier release
+    When the sessions of "HUG-1" are ended
+    Then the Tern session "hugin-hug-1" is closed
+
+  Scenario: Closing a card leaves the session of a card with a longer ID alone
+    Given Tern is available
+    And a running card "HUG-3"
+    And a Tern session "hug/fix-race--HUG-30" left by an earlier release
+    When the sessions of "HUG-3" are ended
+    Then the Tern session "hug/fix-race--HUG-30" is still open

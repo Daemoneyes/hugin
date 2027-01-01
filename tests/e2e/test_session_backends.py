@@ -6,6 +6,7 @@ import json
 import threading
 import urllib.request
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,29 +17,107 @@ from hugin.config import RuntimeSettings, load_presets
 from hugin.models import Card, CardStatus
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
-from hugin.sessions import SessionBackend, TernSessionBackend, _inspect, _reset_tern_inspect_cache
+from hugin.sessions import (
+    SessionBackend,
+    TernSessionBackend,
+    _inspect,
+    _reset_tern_inspect_cache,
+    _session_matches_card,
+    _session_name,
+)
 from hugin.store import BoardStore, SimulatedClock
+
+
+def _card(tmp_path: Path, card_id: str, title: str, **fields: Any) -> Card:
+    store = BoardStore(tmp_path / f"{card_id}.sqlite", clock=SimulatedClock())
+    card = store.create_card(card_id=card_id, title=title, status=CardStatus.RUNNING)
+    return replace(card, **fields)
+
+
+@pytest.mark.parametrize(
+    ("card_id", "title", "fields", "expected"),
+    [
+        (
+            "BILL-3",
+            "Research: H2 2026 frontier automated code review",
+            {"project_id": "billing-svc"},
+            "billing-svc/res-h2-2026-code-review--BILL-3",
+        ),
+        (
+            "BILL-19",
+            "Review PR #4397: Helm CI test framework",
+            {"project_id": "billing-svc"},
+            "billing-svc/rev-pr4397-helm-ci--BILL-19",
+        ),
+        (
+            "HUG-12",
+            "Fix RBAC cache TTL",
+            {"workspace_dir": "/src/acme/billing"},
+            "acme-billing/fix-rbac-cache-ttl--HUG-12",
+        ),
+        (
+            "HUG-13",
+            "Fix RBAC cache TTL",
+            {"workspace_dir": "/src/globex-labs/billing"},
+            "globex-labs-billing/fix-rbac-cache-ttl--HUG-13",
+        ),
+        ("HUG-14", "fix(cache): stale TTL", {"workspace_dir": "/home/me/workspace/billing"}, "hug/fix-stale-ttl--HUG-14"),
+        (
+            "RES-9",
+            "Research: FishWoWaterA RSI & Memory series vs Munin",
+            {"project_id": "research"},
+                "research/fishwowatera-rsi-memory-series--RES-9",
+        ),
+        ("HUG-15", "DIRECT: rotate tokens", {}, "hug/dir-rotate-tokens--HUG-15"),
+        ("HUG-16", "Queue depth", {"inject_prompt": "prompts/research.md"}, "hug/res-queue-depth--HUG-16"),
+        ("HUG-17", "Queue depth", {"inject_prompt": "prompts/review.md"}, "hug/rev-queue-depth--HUG-17"),
+        ("HUG-18", "Queue depth", {"inject_prompt": "prompts/orchestrate.md"}, "hug/orch-queue-depth--HUG-18"),
+        ("HUG-19", "Fixture cleanup", {"inject_prompt": "prompts/implement.md"}, "hug/fixture-cleanup--HUG-19"),
+        ("HUG-20", "!!!", {}, "hug/HUG-20"),
+    ],
+)
+def test_session_name(tmp_path: Path, card_id: str, title: str, fields: dict[str, str], expected: str) -> None:
+    name = _session_name(_card(tmp_path, card_id, title, **fields))
+    assert name == expected
+    assert _session_matches_card(name, card_id)
+
+
+def test_session_match_covers_legacy_names_without_prefix_collisions() -> None:
+    assert _session_matches_card("hugin-authz-3", "AUTHZ-3")
+    assert _session_matches_card("billing/fix-cache--AUTHZ-3", "AUTHZ-3")
+    assert not _session_matches_card("billing/fix-cache--AUTHZ-30", "AUTHZ-3")
+    assert not _session_matches_card("hugin-authz-30", "AUTHZ-3")
+    assert not _session_matches_card("billing/AUTHZ-30", "AUTHZ-3")
+    assert not _session_matches_card("", "AUTHZ-3")
 
 
 def test_child_card_with_live_parent_uses_tern_tab(tmp_path: Path, doubles: Any) -> None:
     settings = RuntimeSettings(session_poll_seconds=0.02, graceful_stop_seconds=2.0)
     backend = TernSessionBackend(OmpAdapter(live=True, settings=settings), settings)
-    backend._new_session("HUG-1", cwd=str(tmp_path), argv=["echo", "parent"])
+    backend._new_session(_card(tmp_path, "HUG-1", "Parent work"), cwd=str(tmp_path), argv=["echo", "parent"])
 
-    backend._new_session("HUG-2", cwd=str(tmp_path), argv=["echo", "child"], parent_id="HUG-1")
+    child = _card(tmp_path, "HUG-2", "Child work")
+    backend._new_session(child, cwd=str(tmp_path), argv=["echo", "child"], parent_id="HUG-1")
 
     tab_calls = [call for call in doubles.tern.calls() if call[:2] == ["new", "tab"]]
-    assert tab_calls == [["new", "tab", "hugin-hug-1", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]]
+    assert tab_calls == [
+        ["new", "tab", "hug/parent-work--HUG-1", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]
+    ]
+    backend.stop("HUG-2")
+    assert doubles.tern.session("hug/parent-work--HUG-1") is not None, "closing a child tab keeps the parent"
 
 
 def test_child_card_without_live_parent_falls_back_to_session(tmp_path: Path, doubles: Any) -> None:
     settings = RuntimeSettings(session_poll_seconds=0.02, graceful_stop_seconds=2.0)
     backend = TernSessionBackend(OmpAdapter(live=True, settings=settings), settings)
 
-    backend._new_session("HUG-2", cwd=str(tmp_path), argv=["echo", "child"], parent_id="HUG-1")
+    child = _card(tmp_path, "HUG-2", "Child work")
+    backend._new_session(child, cwd=str(tmp_path), argv=["echo", "child"], parent_id="HUG-1")
 
     session_calls = [call for call in doubles.tern.calls() if call[:2] == ["new", "session"]]
-    assert session_calls == [["new", "session", "hugin-hug-2", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]]
+    assert session_calls == [
+        ["new", "session", "hug/child-work--HUG-2", "--cwd", str(tmp_path), "--keep-open", "--json", "--", "echo", "child"]
+    ]
 
 
 class RecordingSessionBackend(SessionBackend):
@@ -92,8 +171,8 @@ def test_e2e_live_omp_card_runs_in_tern_and_dashboard_takeover_focuses_it(tmp_pa
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         runner.dispatch("HUG-500")
-        doubles.wait_until(lambda: doubles.tern.session("hugin-hug-500") is not None)
-        session = doubles.tern.session("hugin-hug-500")
+        doubles.wait_until(lambda: doubles.tern.session("hug/ship--HUG-500") is not None)
+        session = doubles.tern.session("hug/ship--HUG-500")
 
         argv = session["argv"]
         spec = load_presets()["cheap"]
@@ -118,14 +197,14 @@ def test_e2e_live_omp_card_runs_in_tern_and_dashboard_takeover_focuses_it(tmp_pa
         assert f"--model={spec.default_model}" in takeover["command"]
         assert ["focus", str(session["id"])] in doubles.tern.calls()
 
-        doubles.tern.finish_turn("hugin-hug-500", text="HUGIN_OK")
+        doubles.tern.finish_turn("hug/ship--HUG-500", text="HUGIN_OK")
         runner.wait_for("HUG-500", timeout=10.0)
         done = store.get_card("HUG-500")
         assert done is not None and done.status == CardStatus.NEEDS_REVIEW
         assert Path(done.last_output_path).read_text(encoding="utf-8") == "HUGIN_OK"
 
         runner.complete_card("HUG-500")
-        assert doubles.tern.session("hugin-hug-500") is None
+        assert doubles.tern.session("hug/ship--HUG-500") is None
     finally:
         runner.stop_worker("HUG-500")
         server.shutdown()

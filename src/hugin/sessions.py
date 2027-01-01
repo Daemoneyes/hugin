@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -29,6 +30,23 @@ from hugin.models import Card
 
 TERN_CLI_TIMEOUT_SECONDS = 10.0
 TERN_INSPECT_CACHE_SECONDS = 10.0
+
+# Session names read `<project>/<tag>-<slug>--<CARD-ID>` in Tern's narrow sidebar.
+SLUG_MAX_CHARS = 30
+SLUG_MAX_WORDS = 4  # a `PR #123` reference counts as two
+
+_TITLE_PREFIX = re.compile(r"^\s*(research|review|direct|fix|feat|chore|docs|spike)(?:\([^)]*\))?(?::|\s|$)", re.I)
+_TITLE_TAGS = {"research": "res", "review": "rev", "direct": "dir"}
+_PLAYBOOK_TAGS = {"research.md": "res", "review.md": "rev", "orchestrate.md": "orch"}
+# A tag is dropped when the project name already says it.
+_TAG_MEANINGS = {"res": "research", "rev": "review", "orch": "orchestrate"}
+_PR_REFERENCE = re.compile(r"\bpr\s*#\s*(\d+)")
+_SLUG_STOPWORDS = frozenset(
+    "a an and are as at be by for from how in into is it of on or should the to vs versus "
+    "what whether why with frontier automated agentic".split()
+)
+# Parent folders that say nothing about which organization a repository belongs to.
+_GENERIC_PARENT_DIRS = frozenset({"", "workspace", "checkouts", "worktrees", "users"})
 
 _tern_inspect_lock = threading.Lock()
 _tern_inspect_cached_at: float | None = None
@@ -159,9 +177,61 @@ class _Block:
     exit_status: int | None
 
 
-def _session_name(card_id: str) -> str:
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in card_id.lower())
-    return f"hugin-{safe}"
+def _safe_card_id(card_id: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in card_id.lower())
+
+
+def _safe_project(name: str) -> str:
+    # A leading dash would read as a CLI flag, and `/` separates the project from the rest.
+    return re.sub(r"[^\w.-]+", "-", name.lower()).strip("-.")
+
+
+def _project_label(card: Card) -> str:
+    if card.project_id != "default" and (label := _safe_project(card.project_id)):
+        return label
+    repo = Path(card.workspace_dir)
+    org = repo.parent.name
+    if repo.name and org.lower() not in _GENERIC_PARENT_DIRS:
+        return _safe_project(f"{org}-{repo.name}")
+    return _safe_project(card.project_prefix)
+
+
+def _slug(text: str) -> str:
+    slug = ""
+    budget = SLUG_MAX_WORDS
+    for word in re.findall(r"[^\W_]+", _PR_REFERENCE.sub(r"pr\1", text.lower())):
+        if word in _SLUG_STOPWORDS:
+            continue
+        budget -= 2 if re.fullmatch(r"pr\d+", word) else 1
+        joined = f"{slug}-{word}" if slug else word[:SLUG_MAX_CHARS]
+        if budget < 0 or len(joined) > SLUG_MAX_CHARS:
+            break
+        slug = joined
+    return slug
+
+
+def _session_name(card: Card) -> str:
+    project = _project_label(card)
+    prefix = _TITLE_PREFIX.match(card.title)
+    if prefix is not None:
+        word = prefix[1].lower()
+        tag = _TITLE_TAGS.get(word, word)
+        title = card.title[prefix.end() :]
+    else:
+        tag = _PLAYBOOK_TAGS.get(Path(card.inject_prompt).name, "")
+        title = card.title
+    if project in (tag, _TAG_MEANINGS.get(tag)):
+        tag = ""
+    anchor = _safe_card_id(card.id).upper()
+    leaf = "-".join(part for part in (tag, _slug(title)) if part)
+    return f"{project}/{leaf}--{anchor}" if leaf else f"{project}/{anchor}"
+
+
+def _session_matches_card(session_name: str, card_id: str) -> bool:
+    """Whether a session name belongs to the card, including `hugin-<id>` names of earlier releases."""
+    name = session_name.lower()
+    safe = _safe_card_id(card_id)
+    return name == f"hugin-{safe}" or name.endswith((f"--{safe}", f"/{safe}"))
 
 
 def shell_command(argv: list[str], *, cwd: str) -> str:
@@ -246,6 +316,8 @@ class TernSessionBackend(SessionBackend):
         self._settings = settings
         self._lock = threading.Lock()
         self._blocks: dict[str, int] = {}
+        # Names of the sessions opened per card, to report a block that another window shows.
+        self._session_names: dict[str, str] = {}
         # Serialises session creation with teardown, so a stop never misses a session being opened.
         self._lifecycle = threading.Lock()
 
@@ -270,19 +342,19 @@ class TernSessionBackend(SessionBackend):
                 return self._failed(cwd, 1, "stopped before the session started")
             # A session left from an earlier attempt still owns the card's session name.
             self._close(card.id)
-            block_id = self._new_session(card.id, cwd=cwd, argv=argv, parent_id=card.parent_id)
+            block_id = self._new_session(card, cwd=cwd, argv=argv, parent_id=card.parent_id)
         return self._await_turn(card.id, block_id, cwd=cwd, report_path=report_path, cancel=cancel)
 
     def _live_parent_session(self, parent_id: str) -> str | None:
         blocks = _list_blocks()
         if blocks is None:
             return None
-        parent_name = _session_name(parent_id)
-        if any(block.session == parent_name and block.exit_status is None for block in blocks):
-            return parent_name
-        return None
+        return next(
+            (b.session for b in blocks if b.exit_status is None and _session_matches_card(b.session, parent_id)),
+            None,
+        )
 
-    def _new_session(self, card_id: str, *, cwd: str, argv: list[str], parent_id: str | None = None) -> int:
+    def _new_session(self, card: Card, *, cwd: str, argv: list[str], parent_id: str | None = None) -> int:
         if parent_id is not None:
             parent_session = self._live_parent_session(parent_id)
             if parent_session is not None:
@@ -294,17 +366,19 @@ class TernSessionBackend(SessionBackend):
                     block_id = int(json.loads(proc.stdout)["block"])
                     _invalidate_tern_inspect_cache()
                     with self._lock:
-                        self._blocks[card_id] = block_id
+                        self._blocks[card.id] = block_id
                     return block_id
 
-        proc = _tern("new", "session", _session_name(card_id), "--cwd", cwd, "--keep-open", "--json", "--", *argv)
+        name = _session_name(card)
+        proc = _tern("new", "session", name, "--cwd", cwd, "--keep-open", "--json", "--", *argv)
         if proc is None or proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip() if proc is not None else "tern CLI unavailable"
             raise RuntimeError(f"tern could not open a session: {detail}")
         block_id = int(json.loads(proc.stdout)["block"])
         _invalidate_tern_inspect_cache()
         with self._lock:
-            self._blocks[card_id] = block_id
+            self._blocks[card.id] = block_id
+            self._session_names[card.id] = name
         return block_id
 
     def _failed(self, cwd: str, exit_code: int, reason: str) -> WorkerRunResult:
@@ -354,8 +428,7 @@ class TernSessionBackend(SessionBackend):
         """Blocks of this card's session, including the tracked one if the human moved or renamed it."""
         with self._lock:
             tracked = self._blocks.get(card_id)
-        name = _session_name(card_id)
-        return [b for b in blocks if b.id == tracked or b.session == name]
+        return [b for b in blocks if b.id == tracked or _session_matches_card(b.session, card_id)]
 
     def _live_block(self, card_id: str, blocks: list[_Block]) -> _Block | None:
         live = [b for b in self._card_blocks(card_id, blocks) if b.exit_status is None]
@@ -372,22 +445,24 @@ class TernSessionBackend(SessionBackend):
         blocks = _list_blocks()
         if blocks is None:
             return None
-        name = _session_name(card.id)
         argv = self._adapter.build_takeover_command(card)
         command = shell_command(argv, cwd=cwd)
         block = self._live_block(card.id, blocks)
         if block is not None:
+            with self._lock:
+                tracked_name = self._session_names.get(card.id)
+            name = block.session or tracked_name or _session_name(card)
             if _tern_in_any_window("focus", str(block.id)):
                 return {"mode": "tern_focused", "session": name, "command": command}
             detail = "the worker is still running, but Tern could not focus its block"
             return {"mode": "tern_live", "session": name, "command": command, "detail": detail}
         self.stop(card.id)
         try:
-            block_id = self._new_session(card.id, cwd=cwd, argv=argv)
+            block_id = self._new_session(card, cwd=cwd, argv=argv)
         except RuntimeError as exc:
             return {"mode": "command_only", "command": command, "detail": str(exc)}
         _tern("focus", str(block_id))
-        return {"mode": "tern_opened", "session": name, "command": command}
+        return {"mode": "tern_opened", "session": _session_name(card), "command": command}
 
     def stop(self, card_id: str) -> bool:
         with self._lifecycle:
@@ -397,14 +472,16 @@ class TernSessionBackend(SessionBackend):
         blocks = _list_blocks()
         if blocks is None:
             return False
-        name = _session_name(card_id)
+        # A retitled card or an earlier release may have left sessions under other names.
+        names = {b.session for b in blocks if _session_matches_card(b.session, card_id)}
         with self._lock:
             tracked = self._blocks.pop(card_id, None)
+            self._session_names.pop(card_id, None)
         stopped = False
-        if any(b.session == name for b in blocks):
-            stopped = _tern_in_any_window("kill", "session", name)
+        for name in sorted(names):
+            stopped = _tern_in_any_window("kill", "session", name) or stopped
         # The human may have moved the worker's block out of its session or window.
-        if any(b.id == tracked and b.session != name for b in blocks):
+        if any(b.id == tracked and b.session not in names for b in blocks):
             stopped = _tern_in_any_window("close", str(tracked)) or stopped
         _invalidate_tern_inspect_cache()
         return stopped
