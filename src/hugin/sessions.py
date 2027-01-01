@@ -32,7 +32,7 @@ TERN_CLI_TIMEOUT_SECONDS = 10.0
 TERN_INSPECT_CACHE_SECONDS = 10.0
 
 # Session names read `<project>/<tag>-<slug>--<CARD-ID>` in Tern's narrow sidebar.
-SLUG_MAX_CHARS = 23
+SLUG_MAX_CHARS = 30
 SLUG_MAX_WORDS = 4  # a `PR #123` reference counts as two
 
 _TITLE_PREFIX = re.compile(r"^\s*(research|review|direct|fix|feat|chore|docs|spike)(?:\([^)]*\))?(?::|\s|$)", re.I)

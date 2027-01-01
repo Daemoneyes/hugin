@@ -66,7 +66,7 @@ def _card(tmp_path: Path, card_id: str, title: str, **fields: Any) -> Card:
             "RES-9",
             "Research: FishWoWaterA RSI & Memory series vs Munin",
             {"project_id": "research"},
-            "research/fishwowatera-rsi-memory--RES-9",
+                "research/fishwowatera-rsi-memory-series--RES-9",
         ),
         ("HUG-15", "DIRECT: rotate tokens", {}, "hug/dir-rotate-tokens--HUG-15"),
         ("HUG-16", "Queue depth", {"inject_prompt": "prompts/research.md"}, "hug/res-queue-depth--HUG-16"),
