@@ -233,10 +233,17 @@ class OmpAdapter(InteractiveHarnessAdapter):
             f"--plan={spec.plan_model}",
         ]
 
-    def _tool_flags(self, card: Card) -> list[str]:
-        """Restrict the worker to its card type's tool allow-list."""
+    def _tool_flags(self, card: Card, *, allow_extensions: bool = False) -> list[str]:
+        """Restrict the worker to its card type's tool allow-list.
+
+        `omp` forbids combining `--no-tools` with `--extension`, so interactive
+        sessions that load the turn-report extension drop `--no-tools` and add `--no-lsp`.
+        """
         spec = card_type_for(card.inject_prompt, self._config_dir, review_playbook=self._settings.review.playbook)
-        return ["--no-tools", f"--tools={','.join(spec.tools)}"] if spec.tools else []
+        if not spec.tools:
+            return []
+        prefix = "--no-lsp" if allow_extensions else "--no-tools"
+        return [prefix, f"--tools={','.join(spec.tools)}"]
 
     def _session_flag(self, card: Card, resume: bool) -> str:
         return f"--resume={card.session_id}" if resume else f"--session-id={card.session_id}"
@@ -258,7 +265,7 @@ class OmpAdapter(InteractiveHarnessAdapter):
             f"{CARD_ID_ENV}={card.id}",
             shutil.which("omp") or "omp",
             self._session_flag(card, resume),
-            *self._tool_flags(card),
+            *self._tool_flags(card, allow_extensions=True),
             *self._model_flags(card),
             f"--extension={OMP_TURN_REPORT_EXTENSION}",
             f"--hugin-turn-report={report_path}",

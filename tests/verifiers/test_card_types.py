@@ -53,15 +53,15 @@ def test_playbook_drives_defaults_tools_and_hold(
     card = store.create_card(title="Run", status=CardStatus.RUNNING, inject_prompt=playbook)
     assert (card.preset, card.isolation) == (preset, isolation)
     adapter = OmpAdapter(settings=load_settings())
-    commands = (
-        adapter.build_command(card, cwd=str(tmp_path), prompt="go"),
-        adapter.session_command(card, prompt="go", resume=False, report_path=tmp_path / "turn.json"),
-    )
-    for cmd in commands:
-        if tools is None:
-            assert "--no-tools" not in cmd
-        else:
-            assert "--no-tools" in cmd and f"--tools={tools}" in cmd
+    build_cmd = adapter.build_command(card, cwd=str(tmp_path), prompt="go")
+    session_cmd = adapter.session_command(card, prompt="go", resume=False, report_path=tmp_path / "turn.json")
+    assert "--no-tools" not in session_cmd, "omp rejects --no-tools combined with --extension"
+    if tools is None:
+        assert "--no-tools" not in build_cmd
+        assert "--no-lsp" not in session_cmd
+    else:
+        assert "--no-tools" in build_cmd and f"--tools={tools}" in build_cmd
+        assert "--no-lsp" in session_cmd and f"--tools={tools}" in session_cmd
 
     done = store.submit_evidence(card_id=card.id, commit_sha="abc", test_cmd="t", exit_code=0, summary="ok")
     assert done.status == (CardStatus.NEEDS_REVIEW if held else CardStatus.DONE)
