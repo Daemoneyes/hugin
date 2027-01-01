@@ -176,8 +176,8 @@ def test_e2e_live_omp_card_runs_in_tern_and_dashboard_takeover_focuses_it(tmp_pa
 
         argv = session["argv"]
         spec = load_presets()["cheap"]
-        assert argv[:2] == ["env", "HUGIN_CARD_ID=HUG-500"]
-        assert Path(argv[2]).name == "omp"
+        assert argv[:3] == ["env", "HUGIN_CARD_ID=HUG-500", "HUGIN_TAKEOVER="]
+        assert Path(argv[3]).name == "omp"
         assert "-p" not in argv, "a sidebar session must stay interactive"
         assert f"--session-id={card.session_id}" in argv
         assert f"--model={spec.default_model}" in argv

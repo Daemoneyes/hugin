@@ -77,6 +77,16 @@ Feature: Task Orchestration, Fan-in Dependencies, Trust Boundaries, and Decision
     Then the host_direct child has status "awaiting_approval"
     And creating a child with a different parent_id than "HUG-312" is rejected
 
+  Scenario: A human Take Over session creates trusted children under the taken-over card
+    Given an isolated Hugin board with a simulated clock
+    And a running Lead Card "HUG-314" with workspace "/tmp/repo-alpha"
+    When MCP is invoked from a Take Over session of card "HUG-314"
+    And the human creates a mergeable child "Implement parser" with auto_start true
+    Then the created child has parent "HUG-314"
+    And the created child inherits workspace "/tmp/repo-alpha"
+    And the created child has origin "user_direct" and trust "high"
+    And the created child has status "running"
+
   Scenario: Worker-created ephemeral child fails closed when no isolated workspace provider exists
     Given an isolated Hugin board with a simulated clock and no isolated workspace provider
     And a running Lead Card "HUG-313"

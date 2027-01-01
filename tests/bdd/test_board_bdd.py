@@ -370,6 +370,9 @@ def then_tern_resume_models(ctx: BddCtx, card_id: str, preset: str, fake_tern: F
     spec = load_presets(tmp_path / "cfg")[preset]
     [launch] = [call for call in fake_tern.calls() if call[:2] == ["new", "session"]]
     assert launch[launch.index("--") + 1 :] == [
+        "env",
+        f"HUGIN_CARD_ID={card_id}",
+        "HUGIN_TAKEOVER=1",
         "omp",
         f"--resume={card.session_id}",
         f"--model={spec.default_model}",

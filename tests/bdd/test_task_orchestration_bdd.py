@@ -18,6 +18,7 @@ from hugin.config import RuntimeSettings, WorkspaceProviderSpec, WorkspacesConfi
 from hugin.mcp_server import serve_mcp_stdio
 from hugin.models import (
     CARD_ID_ENV,
+    TAKEOVER_ENV,
     Card,
     CardStatus,
     DecisionItem,
@@ -426,6 +427,25 @@ def given_lead_workspace(ctx: OrchCtx, card_id: str, workspace: str) -> None:
 @given(parsers.parse('a running Lead Card "{card_id}"'))
 def given_lead(ctx: OrchCtx, card_id: str) -> None:
     ctx.store.create_card(card_id=card_id, title=f"Lead {card_id}", status=CardStatus.RUNNING)
+
+
+@when(parsers.parse('MCP is invoked from a Take Over session of card "{card_id}"'))
+def when_takeover_session(ctx: OrchCtx, card_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx.mcp_env[CARD_ID_ENV] = card_id
+    monkeypatch.setenv(TAKEOVER_ENV, "1")
+
+
+@when(parsers.parse('the human creates a mergeable child "{title}" with auto_start true'))
+def when_takeover_child(ctx: OrchCtx, title: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    response = _call_mcp(
+        ctx.store,
+        "board_create_card",
+        {"title": title, "isolation": "mergeable", "auto_start": True},
+        monkeypatch=monkeypatch,
+        card_id_env=ctx.mcp_env[CARD_ID_ENV],
+    )
+    payload = json.loads(response["result"]["content"][0]["text"])
+    ctx.last_created = ctx.card(payload["card"]["id"])
 
 
 @when(parsers.parse('the worker creates a mergeable child "{title}" claiming origin "{origin}" and auto_start true'))

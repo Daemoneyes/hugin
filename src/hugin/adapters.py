@@ -12,7 +12,7 @@ from pathlib import Path
 
 from hugin.card_types import card_type_for
 from hugin.config import PresetSpec, RuntimeSettings, load_presets, load_settings
-from hugin.models import CARD_ID_ENV, Card, HandoffBrief, TrustLevel
+from hugin.models import CARD_ID_ENV, TAKEOVER_ENV, Card, HandoffBrief, TrustLevel
 from hugin.report import summary_line
 from hugin.store import BoardStore
 
@@ -128,6 +128,11 @@ class InteractiveHarnessAdapter(HarnessAdapter):
         """Turn the reported output of an interactive turn into objective exit evidence."""
 
 
+def _takeover_env(card: Card) -> list[str]:
+    """Argv prefix that binds a Take Over session to its card and marks the human as present."""
+    return ["env", f"{CARD_ID_ENV}={card.id}", f"{TAKEOVER_ENV}=1"]
+
+
 class MockAdapter(HarnessAdapter):
     name = "mock"
 
@@ -145,7 +150,7 @@ class MockAdapter(HarnessAdapter):
         return cmd
 
     def build_takeover_command(self, card: Card) -> list[str]:
-        return ["mock-harness", "--card", card.id, "--preset", card.preset, "--resume"]
+        return [*_takeover_env(card), "mock-harness", "--card", card.id, "--preset", card.preset, "--resume"]
 
     def run_card(
         self,
@@ -257,12 +262,13 @@ class OmpAdapter(InteractiveHarnessAdapter):
         return cmd
 
     def build_takeover_command(self, card: Card) -> list[str]:
-        return ["omp", f"--resume={card.session_id}", *self._model_flags(card)]
+        return [*_takeover_env(card), "omp", f"--resume={card.session_id}", *self._model_flags(card)]
 
     def session_command(self, card: Card, *, prompt: str, resume: bool, report_path: Path) -> list[str]:
         return [
             "env",
             f"{CARD_ID_ENV}={card.id}",
+            f"{TAKEOVER_ENV}=",
             shutil.which("omp") or "omp",
             self._session_flag(card, resume),
             *self._tool_flags(card, allow_extensions=True),
@@ -321,7 +327,7 @@ class OmpAdapter(InteractiveHarnessAdapter):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            env={**os.environ, CARD_ID_ENV: card.id},
+            env={**os.environ, CARD_ID_ENV: card.id, TAKEOVER_ENV: ""},
         )
         if on_spawn is not None:
             on_spawn(proc)
