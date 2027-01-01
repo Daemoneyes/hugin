@@ -359,6 +359,8 @@ class Card:
     merge_conflicts: list[MergeConflict] = field(default_factory=list)
     decisions: list[DecisionItem] = field(default_factory=list)
     decision_ack_required: bool = False
+    # Card a Review card audits; `parent_id` stays the tree root, so it may differ.
+    review_of: str | None = None
 
     @property
     def awaiting_decision(self) -> bool:
@@ -393,6 +395,7 @@ class Card:
             "priority": self.priority.value,
             "status": self.status.value,
             "parent_id": self.parent_id,
+            "review_of": self.review_of,
             "depends_on_ids": list(self.depends_on_ids),
             "decisions": [d.to_dict() for d in self.decisions],
             "decision_ack_required": self.decision_ack_required,

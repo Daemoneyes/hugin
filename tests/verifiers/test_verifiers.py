@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -361,3 +362,22 @@ def test_done_via_mcp_evidence_closes_session_backend(tmp_path: Path) -> None:
     card = store.get_card("HUG-DONE-1")
     assert card is not None and card.status == CardStatus.DONE
     assert stopped == ["HUG-DONE-1"]
+
+
+def test_review_of_migration_is_additive(tmp_path: Path) -> None:
+    db = tmp_path / "board.sqlite"
+    store = BoardStore(db)
+    store.create_card(card_id="HUG-1", title="Keep me", description="payload")
+    store.append_timeline("HUG-1", kind="human", actor="You", text="note")
+    store.close()
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE cards DROP COLUMN review_of")
+    conn.commit()
+    conn.close()
+
+    reopened = BoardStore(db)
+    card = reopened.get_card("HUG-1")
+    assert card is not None
+    assert (card.title, card.description, card.review_of) == ("Keep me", "payload", None)
+    assert "note" in [e.text for e in reopened.list_timeline("HUG-1")]
+    reopened.close()

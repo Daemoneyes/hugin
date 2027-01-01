@@ -37,7 +37,6 @@ from hugin.models import (
     CardStatus,
     HandoffBrief,
     MergeConflict,
-    Priority,
     TrustLevel,
 )
 from hugin.notifications import notify_human
@@ -152,21 +151,25 @@ class WorkerRunner:
         if human_notes:
             limit = self.settings.human_notes_context_limit
             parts.append("# Human High-Trust Constraints\n" + "\n".join(f"- {n}" for n in human_notes[-limit:]))
-        # Layer 1: Parent high-trust constraints (downward).
-        if card.parent_id:
-            parent = self.store.get_card(card.parent_id)
-            if parent is not None:
-                p_notes = [
-                    e.text
-                    for e in self.store.list_timeline(parent.id)
-                    if e.trust == TrustLevel.HIGH and e.kind == "human" and e.actor not in _BOILERPLATE_ACTORS
-                ]
-                parent_lines = [f"# Parent Context ({parent.id})\n- Title: {parent.title}"]
-                if p_notes:
-                    limit = self.settings.human_notes_context_limit
-                    parent_lines.append("- Human high-trust constraints:")
-                    parent_lines.extend(f"  * {n}" for n in p_notes[-limit:])
-                parts.append("\n".join(parent_lines))
+        # Layer 1: Parent and review-target high-trust constraints (downward).
+        related = [("Parent Context", card.parent_id)]
+        if card.review_of != card.parent_id:
+            related.append(("Review Target", card.review_of))
+        for heading, related_id in related:
+            source = self.store.get_card(related_id) if related_id else None
+            if source is None:
+                continue
+            notes = [
+                e.text
+                for e in self.store.list_timeline(source.id)
+                if e.trust == TrustLevel.HIGH and e.kind == "human" and e.actor not in _BOILERPLATE_ACTORS
+            ]
+            lines = [f"# {heading} ({source.id})\n- Title: {source.title}"]
+            if notes:
+                limit = self.settings.human_notes_context_limit
+                lines.append("- Human high-trust constraints:")
+                lines.extend(f"  * {n}" for n in notes[-limit:])
+            parts.append("\n".join(lines))
         # Layer 2: Bounded 1-hop upstream dependency slice (medium-trust reference data).
         if card.depends_on_ids:
             dep_lines = [
@@ -226,51 +229,15 @@ class WorkerRunner:
 
     def spawn_review_child(
         self,
-        parent_id: str,
+        target_id: str,
         *,
-        model: str | None = None,
+        debate: bool = False,
         reason: str = "",
         origin: str = "user_direct",
     ) -> Card:
-        """Create and dispatch an independent read-only Review child card using explicit --model."""
-        parent = self.store.get_card(parent_id)
-        if parent is None:
-            raise ValueError(f"card {parent_id} not found")
-        if parent.status != CardStatus.NEEDS_REVIEW:
-            raise ValueError(f"card {parent_id} is not ready for review")
-        review = self.settings.review
-        if review.mode == "off":
-            raise ValueError("review.mode is off")
-        chosen_model = model or review.primary_model
-        commit = parent.evidence.commit_sha if parent.evidence is not None else ""
-        checkout = parent.active_checkout_path or parent.workspace_dir
-        source = " | ".join(
-            part
-            for part in (
-                f"branch: {parent.title}",
-                f"commit: {commit}" if commit else "",
-                f"checkout: {checkout}" if checkout else "",
-            )
-            if part
-        )
-        desc = f"Read-only review child of {parent.id}. Review the parent branch/PR/commit/checkout. {source}"
-        if reason:
-            desc += f"\nTrigger: {reason}"
-        child = self.store.create_card(
-            title=f"Deep review: {parent.title}",
-            description=desc,
-            workspace_dir=checkout,
-            project_id=parent.project_id,
-            project_prefix=parent.project_prefix,
-            priority=Priority.DEEP,
-            status=CardStatus.RUNNING,
-            parent_id=parent.id,
-            preset=parent.preset,
-            model_override=chosen_model,
-            inject_prompt=review.playbook,
-            isolation="ephemeral",
-            origin=origin,
-            trust=TrustLevel.HIGH if origin == "user_direct" else TrustLevel.MEDIUM,
+        """Create and dispatch an independent read-only Review card of `target_id`."""
+        child = self.store.create_review_card(
+            target_id, self.settings.review, debate=debate, reason=reason, origin=origin
         )
         self.dispatch(child.id)
         return child

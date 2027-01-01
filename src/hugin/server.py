@@ -211,6 +211,15 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
         out: dict[str, Any] = json.loads(raw.decode("utf-8"))
         return out
 
+    def _start_review(self, card_id: str, *, debate: bool) -> str:
+        """Human-triggered Review card; without a runner the scheduler of another process picks it up."""
+        if self.server.runner is not None:
+            child = self.server.runner.spawn_review_child(card_id, debate=debate)
+        else:
+            child = self.server.store.create_review_card(card_id, self.server.settings.review, debate=debate)
+        self.server.broadcast("state", {"toast": f"{child.title} created: {child.id}"})
+        return child.id
+
     def do_GET(self) -> None:
         url = urlparse(self.path)
         path = url.path
@@ -378,35 +387,9 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                         self.server.runner.stop_worker(cid)
                     self.server.broadcast("state", {"toast": f"{cid} stopped"})
                 elif kind == "deep_review":
-                    model = str(body.get("model", "")) or None
-                    if self.server.runner is not None:
-                        child = self.server.runner.spawn_review_child(cid, model=model, origin="user_direct")
-                    else:
-                        parent = store.get_card(cid)
-                        if parent is None:
-                            raise ValueError(f"card {cid} not found")
-                        if parent.status != CardStatus.NEEDS_REVIEW:
-                            raise ValueError(f"card {cid} is not ready for review")
-                        review = self.server.settings.review
-                        if review.mode == "off":
-                            raise ValueError("review.mode is off")
-                        child = store.create_card(
-                            title=f"Deep review: {parent.title}",
-                            description=f"Read-only review child of {parent.id}.",
-                            workspace_dir=parent.active_checkout_path or parent.workspace_dir,
-                            project_id=parent.project_id,
-                            project_prefix=parent.project_prefix,
-                            priority=Priority.DEEP,
-                            status=CardStatus.RUNNING,
-                            parent_id=parent.id,
-                            preset=parent.preset,
-                            model_override=model or review.primary_model,
-                            inject_prompt=review.playbook,
-                            isolation="ephemeral",
-                            origin="user_direct",
-                        )
-                    extra_resp["child_card_id"] = child.id
-                    self.server.broadcast("state", {"toast": f"Deep review created: {child.id}"})
+                    extra_resp["child_card_id"] = self._start_review(cid, debate=False)
+                elif kind == "debate_review":
+                    extra_resp["child_card_id"] = self._start_review(cid, debate=True)
                 elif kind == "respawn":
                     new_preset = body.get("preset")
                     reset_ws = bool(body.get("reset_workspace", False))

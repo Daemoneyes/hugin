@@ -13,12 +13,13 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from hugin.card_types import card_type_for
-from hugin.config import RuntimeSettings, load_settings
+from hugin.config import ReviewSettings, RuntimeSettings, load_settings
 from hugin.export import export_board
 from hugin.models import (
     DEFAULT_PLAYBOOK,
     MERGE_RESOLVE_ATTEMPTS,
     MERGE_STATUSES,
+    UPSTREAM_SLICE_SUMMARY_CHARS,
     Card,
     CardStatus,
     DecisionItem,
@@ -237,6 +238,7 @@ class BoardStore:
             priority=Priority(str(row["priority"])),
             status=CardStatus(str(row["status"])),
             parent_id=row["parent_id"],
+            review_of=row["review_of"],
             depends_on_ids=dep_ids,
             dimmed=bool(row["dimmed"]),
             preset=str(row["preset"]),
@@ -327,6 +329,7 @@ class BoardStore:
         origin: str = "user_direct",
         trust: TrustLevel = TrustLevel.HIGH,
         max_siblings: int | None = None,
+        review_of: str | None = None,
     ) -> Card:
         """Create a card; unset preset and isolation come from the playbook's card type.
 
@@ -347,7 +350,8 @@ class BoardStore:
                         raise ValueError("Hugin enforces strictly 1-level subtasks (no 2-level nesting)")
                     if max_siblings is not None:
                         children = self._conn.execute(
-                            "SELECT COUNT(*) FROM cards WHERE parent_id = ?", (parent_id,)
+                            "SELECT COUNT(*) FROM cards WHERE parent_id = ? AND review_of IS NULL",
+                            (parent_id,),
                         ).fetchone()[0]
                         if children >= max_siblings:
                             raise ValueError(
@@ -403,8 +407,8 @@ class BoardStore:
                         id, title, description, workspace_dir, priority, status, parent_id, dimmed,
                         preset, model_override, inject_prompt, isolation, origin, trust,
                         version, created_at, updated_at, status_changed_at, session_id,
-                        project_id, project_prefix
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                        project_id, project_prefix, review_of
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cid,
@@ -426,6 +430,7 @@ class BoardStore:
                         sess_id,
                         card_project_id,
                         card_project_prefix,
+                        review_of,
                     ),
                 )
                 for dep in dep_list:
@@ -451,6 +456,77 @@ class BoardStore:
                 self._conn.rollback()
                 raise
             return self._require(cid)
+
+    def create_review_card(
+        self,
+        target_id: str,
+        review: ReviewSettings,
+        *,
+        debate: bool = False,
+        reason: str = "",
+        origin: str = "user_direct",
+    ) -> Card:
+        """Create a read-only Review card of a needs-review card, attached to the root of its tree.
+
+        The first configured model reviews; only `debate` selects the second one.
+        """
+        target = self.get_card(target_id)
+        if target is None:
+            raise ValueError(f"card {target_id} not found")
+        if target.status != CardStatus.NEEDS_REVIEW:
+            raise ValueError(f"card {target_id} is not ready for review")
+        if review.mode == "off":
+            raise ValueError("review.mode is off")
+        if debate and len(review.models) < 2:
+            raise ValueError("a 2nd Model Debate needs a second model in review.models")
+        if not review.models:
+            raise ValueError("review.models is empty")
+        commit = target.evidence.commit_sha if target.evidence is not None else ""
+        checkout = target.active_checkout_path or target.workspace_dir
+        source = " | ".join(
+            part
+            for part in (
+                f"branch: {target.title}",
+                f"commit: {commit}" if commit else "",
+                f"checkout: {checkout}" if checkout else "",
+            )
+            if part
+        )
+        desc = f"Read-only review of {target.id}. Review its branch/PR/commit/checkout. {source}"
+        if reason:
+            desc += f"\nTrigger: {reason}"
+        if debate:
+            desc += "\nSecond-model debate: challenge the earlier review findings and report what they missed."
+            for prior in self.list_reviews(target.id):
+                if prior.evidence is not None:
+                    summary = prior.evidence.summary[:UPSTREAM_SLICE_SUMMARY_CHARS]
+                    desc += f"\n- {prior.id} (worker-reported, verify): {summary}"
+                    if prior.last_output_path:
+                        desc += f" | report: {prior.last_output_path}"
+        return self.create_card(
+            title=f"{'Debate' if debate else 'Deep'} review: {target.title}",
+            description=desc,
+            workspace_dir=checkout,
+            project_id=target.project_id,
+            project_prefix=target.project_prefix,
+            priority=Priority.DEEP,
+            status=CardStatus.RUNNING,
+            parent_id=target.parent_id or target.id,
+            review_of=target.id,
+            preset=target.preset,
+            model_override=review.models[1 if debate else 0],
+            inject_prompt=review.playbook,
+            isolation="ephemeral",
+            origin=origin,
+            trust=TrustLevel.HIGH if origin == "user_direct" else TrustLevel.MEDIUM,
+        )
+
+    def list_reviews(self, target_id: str) -> list[Card]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM cards WHERE review_of = ? ORDER BY created_at ASC, id ASC", (target_id,)
+            ).fetchall()
+            return [self._row_to_card(r) for r in rows]
 
     def _require(self, card_id: str) -> Card:
         card = self.get_card(card_id)

@@ -7,6 +7,39 @@ Feature: Review child-card triage, check command, and reviewed-SHA lock
     When the worker finishes its turn
     Then the card needs review with 0 review child cards
 
+  Scenario: Reviewing a sub-card attaches the review to the root parent
+    Given a sub-card ready for review with a human constraint
+    When the human requests a Deep Review
+    Then the review card is a sibling of the target and reviews it
+    And the reviewer prompt carries the target's human constraint
+
+  Scenario: Reviewing a top-level card links the review to that card
+    Given a top-level card ready for review
+    When the human requests a Deep Review
+    Then the review card is a child of the target and reviews it
+
+  Scenario: A standalone external PR review card has no linkage
+    When a standalone external PR review card is created
+    Then it has no parent and reviews no card
+
+  Scenario: The second model runs only on an explicit debate
+    Given automatic review mode with models "model-a" and "model-b"
+    When a "deep" preset worker finishes its turn with a diff
+    Then the review cards use models "model-a"
+    When the human requests a Deep Review
+    Then the review cards use models "model-a, model-a"
+    When the human starts a 2nd Model Debate
+    Then the review cards use models "model-a, model-a, model-b"
+
+  Scenario: A debate needs a second review model
+    Given a top-level card ready for review
+    Then a 2nd Model Debate is refused because of "second model"
+
+  Scenario: Review cards do not use up the worker fan-out cap
+    Given a sub-card ready for review with a human constraint
+    When the human requests a Deep Review
+    Then the root parent still accepts a second worker sub-card under a cap of 2
+
   Scenario: Auto mode fast-path spawns a review child with explicit model override on deep preset
     Given automatic review mode with model "github-copilot/gpt-6.2-sol-1m"
     When a "deep" preset worker finishes its turn with a diff

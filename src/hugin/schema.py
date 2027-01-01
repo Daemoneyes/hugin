@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS cards (
     merge_attempt INTEGER NOT NULL DEFAULT 0,
     merge_conflicts TEXT NOT NULL DEFAULT '[]',
     decisions_json TEXT NOT NULL DEFAULT '[]',
-    decision_ack_required INTEGER NOT NULL DEFAULT 0
+    decision_ack_required INTEGER NOT NULL DEFAULT 0,
+    review_of TEXT REFERENCES cards(id)
 );
 
 CREATE TABLE IF NOT EXISTS card_dependencies (
@@ -151,6 +152,7 @@ _CURRENT_CARD_COLS = (
     "merge_conflicts",
     "decisions_json",
     "decision_ack_required",
+    "review_of",
 )
 
 
@@ -202,6 +204,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         ("merge_conflicts", "TEXT NOT NULL DEFAULT '[]'"),
         ("decisions_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("decision_ack_required", "INTEGER NOT NULL DEFAULT 0"),
+        ("review_of", "TEXT REFERENCES cards(id)"),
     ]
     for col, spec in additions:
         if col not in cols:
