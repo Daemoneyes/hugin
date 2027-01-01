@@ -71,6 +71,16 @@ setTimeout(() => {
   fetchArchive();
   const activeView = document.querySelector('.view-root:not(.hidden)');
   const detail = document.querySelector('.detail');
+  const queueGroups = {};
+  let queueGroup = null;
+  for (const node of document.querySelectorAll('#queuePane > *')) {
+    if (node.classList.contains('q-group-title')) {
+      queueGroup = node.querySelector(':scope > span')?.textContent.trim() || null;
+      queueGroups[queueGroup] = [];
+    } else if (queueGroup && node.classList.contains('q-item')) {
+      queueGroups[queueGroup].push({text: node.textContent, parentBadges: [...node.querySelectorAll('.parent-badge')].map(n => n.textContent.trim())});
+    }
+  }
   // Content of a box that scrolls on its own (code block, table) is reachable, so it is not clipped.
   const scrolls = node => {
     for (let p = node.parentElement; p && p !== detail; p = p.parentElement) {
@@ -102,6 +112,7 @@ setTimeout(() => {
     archiveFilters: window.__archiveRequests.some(url => url.includes('kind=')) && window.__archiveRequests.some(url => url.includes('project=')) && window.__archiveRequests.some(url => url.includes('q=')),
     activeScrollWidth: activeView?.scrollWidth || 0,
     activeClientWidth: activeView?.clientWidth || 0,
+    queueGroups,
     deepReviewButtons: [...document.querySelectorAll('.detail-actions .btn')]
       .filter(b => b.textContent.trim() === 'Deep Review').length,
   });
@@ -221,6 +232,22 @@ def show_dashboard(state: dict[str, Any], width: int, tmp_path: Path) -> dict[st
     layout: dict[str, Any] = json.loads(html.unescape(found.group(1)))
     assert layout["innerWidth"] == width
     return layout
+
+
+def test_done_parent_surfaces_blocked_and_review_children(tmp_path: Path) -> None:
+    state = {
+        "cards": [
+            {"id":"HUG-P","title":"Done parent","priority":"P1","status":"done","kind":"CHORE","preset":"standard","isolation":"ovnfs_mergeable","updated_at":1,"description":"","timeline":[],"result":{"failed":False,"exit_code":0,"commit_sha":"abc","summary":"ok"}},
+            {"id":"HUG-B","title":"Blocked child","parent_id":"HUG-P","priority":"P1","status":"blocked","kind":"RCA","preset":"standard","isolation":"ovnfs_mergeable","updated_at":1,"description":"","timeline":[],"result":{"failed":False,"exit_code":0,"commit_sha":"abc","summary":"ok"}},
+            {"id":"HUG-R","title":"Review child","parent_id":"HUG-P","priority":"P1","status":"needs_review","kind":"REVIEW","preset":"standard","isolation":"ovnfs_mergeable","updated_at":1,"description":"","timeline":[],"result":{"failed":False,"exit_code":0,"commit_sha":"abc","summary":"ok"}},
+        ],
+        "presets":[],"prompts":[],"isolations":[],"dnd_mode":False,
+    }
+    layout = show_dashboard(state, 1280, tmp_path)
+    blocked = layout["queueGroups"]["Blocked"]
+    review = layout["queueGroups"]["Needs Review"]
+    assert any("HUG-B" in item["text"] and "Parent: HUG-P" in item["parentBadges"] for item in blocked)
+    assert any("HUG-R" in item["text"] and "Parent: HUG-P" in item["parentBadges"] for item in review)
 
 
 @when("the user switches to Board")
