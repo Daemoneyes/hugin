@@ -27,7 +27,7 @@ flowchart TB
         Core["Board State Machine<br/>Single SQLite (WAL) · Row-Version Safety · Version-Bound Approval"]
         Watchdog["30s Local Process Inspector<br/>PID Alive · --max-time · Evidence-Gated Done · Blocked Dimming"]
         MergeQ["Per-Folder Serial Merge Queue<br/>ovnfs apply --atomic · Reviewed-SHA Lock · Auto Conflict Resolution"]
-        Policy["Cross-Repo Workflow Kernels<br/>bugfix.md · review.md · deep_design.md · ping_triage.md"]
+        Policy["Declarative Card-Type Registry<br/>config/defaults/card_types.toml · prompts/*.md"]
     end
 
     subgraph Decision["Layer 2: Hybrid Decision Engine"]
@@ -37,7 +37,7 @@ flowchart TB
 
     subgraph Exec["Layer 1: Pluggable HarnessAdapter + ovnfs Isolation"]
         Router["Router Instance (Any Harness: OMP / OpenCode / Copilot / Claude)<br/>No Execution Tools · Human Briefs & Cross-Task Dispatch"]
-        Workers["Isolated Workers (1 Card = 1 Clean Worker; Internal Subagents Opaque)<br/>workspace_readonly · ovnfs CoW Checkouts · focus_interactive"]
+        Workers["Isolated Workers (1 Card = 1 Clean Worker; Internal Subagents Opaque)<br/>ephemeral · mergeable · direct"]
     end
 
     Surface <--> Core
@@ -62,8 +62,14 @@ flowchart TB
     3. **Merge Conflict Triage** (`triage_conflict`): `escalate_preset` vs. early `ask_human` (A/B choice).
   - **Fail-closed**: disabled, unreachable, unparseable, or `confidence < confidence_threshold` always falls back to the safe default.
 
-### 3.1b 1-Level Subtask Rules (`parent_id` + `depends_on_ids`)
-- **Strict 1-Level Cap (No Jira Trees)**: Single-PR steps (*read → edit → test → lint*) stay as milestones inside 1 card. Subtasks (`parent_id`, max depth = 1) are created only for independent PRs/repos, genuinely parallel discovery spikes, or staged migrations.
+### 3.1b 1-Level Subtask Rules (`parent_id` + `depends_on_ids`) and Review Links
+
+Hugin separates the Hugin DAG from the OMP task boundary: Hugin cards are durable, reviewable, cross-turn work items; OMP internal `task()` subagents are opaque execution detail inside a worker and do not become cards. This keeps the dashboard graph useful without pretending every model-side subagent is a project milestone.
+
+- **Secretary vs. Decomposer/SPIKE**: the Secretary role is a human-facing intake and dispatch function: it preserves the card, applies trust/risk boundaries, and exposes one batch. A Decomposer or SPIKE role does bounded analysis and may propose independent cards, but it does not govern the board or implicitly approve work.
+- **Rejected Project Steward role**: Hugin deliberately does not promote a persistent “Project Steward” agent as a second orchestrator. Steward-style authority would create hidden A2A state and competing decisions outside the SQLite card model. Projects are coordinated through explicit cards, dependencies, evidence, and human decisions.
+- **Flat review + target-card link**: a Review/Verifier card has `parent_id` set to the audited card's tree root and `review_of` set directly to the audited card. Reviews are not subtasks in the implementation fan-out. This is a flat review relation, not a nested 2-level review tree.
+- **Strict 1-Level Cap (No Jira Trees)**: Single-PR steps (*read → edit → test → lint*) stay as milestones inside 1 card. Work cards (`parent_id`, max depth = 1) are created only for independent PRs/repos, genuinely parallel discovery spikes, or staged migrations.
 - **Worker-Spawned Children**: When `HUGIN_CARD_ID` is set, `board_create_card` forces `parent_id` to the worker's own card (`origin=agent_derived, trust=medium`), inherits `workspace_dir`, and allows `auto_start` only for isolated `ephemeral` children.
 - **Take Over Children**: A Take Over command sets `HUGIN_CARD_ID` and `HUGIN_TAKEOVER=1`. There `board_create_card` defaults an omitted `parent_id` to the taken-over card and applies the human rules (`user_direct/high`, trust red-lines still apply), so `mergeable` children may `auto_start`; the fan-out cap still applies. Worker launches blank `HUGIN_TAKEOVER`. Focusing a still-live worker session does not change its environment, so it stays unattended.
 - **Automatic Fan-In Unblocking**: When every prerequisite in `card_dependencies` reaches `done` or `archived`, any `blocked` dependent with an empty `blocked_reason` atomically transitions to `running`.
@@ -79,13 +85,12 @@ All target harnesses support headless model selection; `HarnessAdapter` maps a c
 | **Claude Code / Codex** | `claude -p --model <m>` / `codex exec --model <m>` | `--resume <id>` / `codex resume` |
 
 ### 3.3 Workspace & Isolation (`ovnfs` + Monorepo Friendly)
-- **3 Per-Card Isolation Modes**:
-  1. `workspace_readonly` *(Default for Pings, Reviews, Investigations — ~50–60% of cards)*: Runs directly in `~/workspace` root for unrestricted cross-repo search; **0 checkouts, 0 build overhead**.
-  2. `ovnfs_checkout` *(Code edits — single or multi-repo)*: Opens a ~1-second zero-copy CoW checkout (`ovnfs new --rev main`) with its own **private `.git` directory**, allowing multiple concurrent Workers on the same base repo to create independent branches and commit freely without locking `.git/index` or copying build caches. Reviewed via `ovnfs diff`, merged back via `ovnfs apply --branch <name>` or `ovnfs land`, auto-purged after landing.
-  3. `focus_interactive` *(20–30 turn Deep Architecture — 3-Step Loop)*:
-     - **Before session**: background Workers/`scout` gather codebase context, benchmarks, and draft options onto the card.
-     - **During session**: clicking **Focus** jumps into the card's bound interactive Harness session (muting all P1, allowing only P0) for uninterrupted 20–30 turn deep design.
-     - **After session**: the session writes finalized decisions back to the card and optionally spawns `Fast` child cards for background POC/implementation.
+- **Semantic isolation modes** are declared by cards, not by stale workspace names:
+  1. `ephemeral`: disposable/never-merged investigation or review workspace.
+  2. `mergeable`: a CoW checkout whose branch is eligible for the serial Merge Queue.
+  3. `direct`: host-workspace execution for explicitly chosen interactive or direct flows.
+- **Workspace providers** resolve in `workspaces.toml` `fallback_order` (normally `ovnfs`, `git_worktree`, `direct`); provider choice is independent of card isolation semantics. For example, a mergeable card may use an `ovnfs` or `git_worktree` provider, while an unavailable provider never silently changes an isolated agent-derived card.
+- **Take Over co-creation loop**: Before, gather bounded context and options onto the card. During, the human focuses the live/ reopened harness session and co-creates with it; `HUGIN_TAKEOVER=1` gives human-created children user-direct/high trust and a default parent of the taken-over card. After, the human returns control with `Unblock` or `Respawn`, and evidence decides whether the card can merge or close.
 
 ### 3.4 Concurrent Conflict Resolution via Serial Merge Queue
 No heavy point-to-point A2A protocol and no manual path-locking ceremony:
@@ -104,7 +109,11 @@ No heavy point-to-point A2A protocol and no manual path-locking ceremony:
   - **Idle (0 pending)**: Tab title `Hugin` + calm neutral favicon dot.
   - **Pending P1 Approvals / AI Feedback Requests (Pull-Only, 0 popups)**: Tab title `(N) Hugin` + amber dot — silently batches until your next 2–3h sweep.
   - **P0 Break-Glass Only**: Tab title `🔴 ! Hugin (N)` + red `!` SVG favicon + Browser `Notification` API (plus optional 1-line terminal `OSC 777` fallback over SSH). No Tern Luau plugin required.
-- **Independent Review Child Cards & Lifecycle Decision Model** (`decision.py`, `runner.py`): simple changes self-review on the worker card via structured `decisions` and summary; complex or risky changes (Fast Path thresholds, `[decision]` model grey-zone classification, or Dashboard **Deep Review** button) spawn an independent read-only `ephemeral` Review child card invoked with explicit `--model` from `[review].models` (decoupled from write-code presets, reserving multi-model adversarial debate up to `max_debate_rounds`). A Review card links the audited card through `review_of`; its `parent_id` is the root of that card's tree (strictly 1 level), and it does not count toward the fan-out cap. `models[0]` serves Deep Review and auto triage; `models[1]` runs only on the explicit **2nd Model Debate** action. An optional `check_cmd` turns evidence red on non-zero exit. `Merge & Done` enforces the Reviewed-SHA lock (`reviewed_head_drift`).
+- **Independent Review Child Cards & Lifecycle Decision Model** (`decision.py`, `runner.py`): simple changes self-review on the worker card via structured `decisions` and summary. The review relation is flat: `review_of` names the audited card directly and `parent_id` names the audited card's tree root. Review cards do not count toward `max_children_per_parent`.
+  - **L0**: no review child; on-demand mode does nothing.
+  - **L1**: Dashboard Deep Review or eligible auto triage uses `models[0]`.
+  - **L2**: explicit Dashboard 2nd Model Debate uses `models[1]`; it is never automatic and has no unbounded debate loop yet.
+  - Review tools are the read-only/verification policy declared by `card_types.toml`; write presets are separate. An optional `check_cmd` turns evidence red on non-zero exit. `Merge & Done` enforces the Reviewed-SHA lock (`reviewed_head_drift`).
 - **Pluggable Session Backends**: A worker turn runs behind `SessionBackend` (`start` / `focus` / `stop`): an interactive Tern sidebar session when Tern is reachable, otherwise a headless subprocess. The harness reports each finished turn to a file, so card state comes only from SQLite, MCP evidence, and persisted logs, never from terminal UI.
 - **Human Overrides & Respawn Handoff**:
   - Evidence-Gated `Done` restricts **only** AI (`trust=medium`). Humans (`origin=user_direct, trust=high`) can ALWAYS click **`Force Done`** to close any card unconditionally.

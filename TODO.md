@@ -1,6 +1,7 @@
 # Hugin TODO — Current Roadmap
 
 ## Completed Baseline
+- [x] Wave 4 documentation sync: Secretary vs. Decomposer/SPIKE vs. rejected Project Steward, `CardTypeSpec`/`card_types.toml`, flat `review_of` reviews with L0/L1/L2 cost tiers, Take Over co-creation, and the Hugin DAG vs. OMP subagent boundary.
 - [x] Durable SQLite WAL state machine (`schema.py` + `store.py` + `export.py`), 1-level subtasks, fan-in `card_dependencies`, `worker_runs` crash-recovery ledger.
 - [x] Semantic workspace isolation (`ephemeral | mergeable | direct`) via `ovnfs` / `git_worktree` / `direct`.
 - [x] Pluggable `SessionBackend` (`TernSessionBackend` + `SubprocessBackend`) with `.turn.json` completion reporting and `Take Over` / `Respawn` handoffs.

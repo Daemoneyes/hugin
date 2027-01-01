@@ -14,13 +14,24 @@ description: "Use when coordinating concurrent coding work through Hugin boards,
 
 Do not use card state as external memory or point-to-point agent messaging.
 
+## Role Boundary
+- **Secretary**: the human-facing intake/dispatch role. It keeps durable card state, applies trust/risk boundaries, batches attention, and reports evidence.
+- **Decomposer/SPIKE**: bounded analysis that discovers independent slices or unknowns and proposes cards. It does not grant approval or become a persistent project authority.
+- **Project Steward**: intentionally rejected. Do not create a second long-lived orchestrator or hide dependencies/decisions outside Hugin's SQLite DAG.
+- **DAG vs. OMP boundary**: Hugin cards and `depends_on_ids` are durable DAG nodes. OMP `task()` subagents are execution detail inside a worker and are not separately carded.
+
+## Review and Take Over
+- Review is flat, not a review-of-review tree: set `review_of` to the audited card directly and `parent_id` to that card's tree root. Reviews do not count toward `max_children_per_parent`.
+- L0: no review child. L1: Deep Review or eligible auto triage uses `models[0]`. L2: explicit 2nd Model Debate uses `models[1]` only.
+- Take Over is a co-creation loop: gather context first, focus/reopen the session for human+worker work, then return control with `Unblock` or `Respawn`. `HUGIN_TAKEOVER=1` makes human-created children user-direct/high-trust and defaulted under the taken-over card.
+
 ## Workflow
 
 1. **Establish scope.** Read the request, identify the deliverable, test surface, and files or directories likely to change. Split only genuinely independent or dependency-ordered work.
 2. **Create cards deliberately.** Use `board_create_card` with a specific title, the smallest useful priority, and explicit `project_id` + `project_prefix` matching the target repository (never leave a repo-specific card in `default`/`HUG` or put cross-repo research inside a product repo like `hugin`/`HUGIN`). Set `parent_id` only for a one-level subtask, and `depends_on_ids` for real prerequisites. Isolation is semantic: `ephemeral`, `mergeable`, or `direct`. When invoked inside a worker (`HUGIN_CARD_ID` set), `parent_id` is forced to the worker card, `origin` becomes `agent_derived`/`medium`, and only isolated `ephemeral` children may `auto_start`; `mergeable` and `direct` children stay `awaiting_approval`. In a human Take Over session (`HUGIN_TAKEOVER=1`), an omitted `parent_id` defaults to the taken-over card and children are `user_direct`/`high`, so `auto_start` works for any isolation; set it only when the human agreed. If the taken-over card is itself a subtask, pass `parent_id` explicitly (1-level rule).
 3. **Dispatch and monitor.** Use `auto_start` only when the card is safe to execute (trust red-lines block untrusted or high-risk titles). Inspect `board_list` for attention, then `board_get_card` for full status, timeline, and feedback. Never use A2A chat as a substitute for card notes.
    - Start with the lowest warranted preset tier: cheap for data fetching, summaries, mechanical small edits, or pure doc formatting; standard for routine implementation, tests, PPT/report generation, or single-repo research/spikes; deep only for cross-repo architecture design, hard root-cause investigations, or complex adversarial reviews. Escalate only when evidence warrants it.
-   - `inject_prompt` selects the card type (`card_types.toml`), which supplies the default `preset` and `isolation` when you omit them: research and orchestrate are `deep`/`ephemeral`, implement is `standard`/`mergeable`, draft is `cheap`/`mergeable`, RCA and verifier are `standard`/`ephemeral`, review is `standard`/`ephemeral`. Pass `preset` explicitly when the work warrants a different tier. Review cards run with `read,grep,glob` only; `prompts/verifier.md` adds `bash`.
+   - `inject_prompt` selects a `CardTypeSpec` from `config/defaults/card_types.toml` (`~/.config/hugin/card_types.toml` overrides it). The live spec supplies the default `preset` and `isolation`, tool policy, hold-in-review, spawn/auto-review eligibility, and `ui_template`; unknown playbooks fall back to FEAT. Pass `preset` explicitly when the work warrants a different tier. Review cards run with `read,grep,glob` only; `prompts/verifier.md` adds `bash`.
    - While any card remains `running`, run one-shot wakeups as a background job:
      `hugin watch --states needs_review,blocked,done,resolving_conflict --once --timeout 1800 --json`
    - Callers using a bash tool with a default foreground deadline must pass `timeout: 0` (or an equivalent no-deadline option) so the watcher is not killed before `--timeout 1800` finishes. If `hugin` is not on `PATH`, check `~/.local/bin/hugin` and `<repo>/.venv/bin/hugin`.
