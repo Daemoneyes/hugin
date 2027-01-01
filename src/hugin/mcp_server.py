@@ -16,6 +16,7 @@ from hugin.models import (
     DEFAULT_PLAYBOOK,
     ISOLATION_MODES,
     LEGACY_ISOLATION_MAP,
+    TAKEOVER_ENV,
     CardStatus,
     Priority,
     TrustLevel,
@@ -38,8 +39,10 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Create a new ticket card (optional 1-level parent_id and fan-in depends_on_ids). "
             "When invoked by a worker (HUGIN_CARD_ID set), parent_id is forced to the worker card, "
-            "origin becomes agent_derived/medium, only isolated ephemeral children may auto_start, "
-            "and the number of children per card is capped (max_children_per_parent). "
+            "origin becomes agent_derived/medium, and only isolated ephemeral children may auto_start. "
+            "In a human Take Over session (HUGIN_TAKEOVER=1), an omitted parent_id defaults to the taken-over "
+            "card and origin/trust/auto_start follow the user_direct rules. "
+            "In both, the number of children per card is capped (max_children_per_parent). "
             "NEVER use it to ask for human approval; use card_request_decision for that."
         ),
         "inputSchema": {
@@ -200,9 +203,8 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
         preset, playbook, isolation = _card_config(args, review_playbook=settings.review.playbook)
         title = str(args["title"])
         own_card_id = os.environ.get(CARD_ID_ENV)
-        max_siblings: int | None = None
-        if own_card_id:
-            max_siblings = settings.max_children_per_parent
+        max_siblings = settings.max_children_per_parent if own_card_id else None
+        if own_card_id and os.environ.get(TAKEOVER_ENV) != "1":
             requested_parent = args.get("parent_id")
             if requested_parent is not None and str(requested_parent) != own_card_id:
                 raise ValueError(
@@ -213,7 +215,7 @@ def _handle_tool_call(store: BoardStore, name: str, args: dict[str, Any]) -> dic
             trust = TrustLevel.MEDIUM
             auto_start = bool(args.get("auto_start", False)) and isolation == "ephemeral"
         else:
-            parent_id = args.get("parent_id")
+            parent_id = args.get("parent_id", own_card_id)
             origin = str(args.get("origin", "user_direct"))
             trust = TrustLevel.HIGH if origin == "user_direct" else TrustLevel.LOW
             auto_start = (

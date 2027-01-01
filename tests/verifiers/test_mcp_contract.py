@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from hugin.adapters import MockAdapter, OmpAdapter, WorkerRunResult
+from hugin.config import load_prompt_text, repo_defaults_dir
 from hugin.mcp_server import serve_mcp_stdio
 from hugin.models import Card, CardStatus
 from hugin.runner import WorkerRunner
@@ -185,11 +186,72 @@ def test_live_worker_process_knows_its_card_id(
 ) -> None:
     fake = tmp_path / "bin" / "omp"
     fake.parent.mkdir()
-    fake.write_text('#!/bin/sh\nprintf "%s" "$HUGIN_CARD_ID"\n', encoding="utf-8")
+    fake.write_text('#!/bin/sh\nprintf "%s|%s" "$HUGIN_CARD_ID" "$HUGIN_TAKEOVER"\n', encoding="utf-8")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
     card = store.create_card(card_id="HUG-77", title="t", status=CardStatus.RUNNING)
+    monkeypatch.setenv("HUGIN_TAKEOVER", "1")  # a runner started from a Take Over shell
 
     result = OmpAdapter(live=True).run_card(card, cwd=str(tmp_path), prompt="p")
 
-    assert result.full_stdout == "HUG-77"
+    assert result.full_stdout == "HUG-77|"
+
+
+@pytest.mark.parametrize(
+    ("takeover", "origin", "trust", "status"),
+    [
+        (None, "agent_derived", "medium", "awaiting_approval"),
+        ("", "agent_derived", "medium", "awaiting_approval"),
+        ("0", "agent_derived", "medium", "awaiting_approval"),
+        ("1", "user_direct", "high", "running"),
+    ],
+)
+def test_only_a_takeover_session_creates_trusted_startable_children(
+    store: BoardStore,
+    monkeypatch: pytest.MonkeyPatch,
+    takeover: str | None,
+    origin: str,
+    trust: str,
+    status: str,
+) -> None:
+    store.create_card(card_id="HUG-1", title="lead", status=CardStatus.BLOCKED)
+    monkeypatch.setenv("HUGIN_CARD_ID", "HUG-1")
+    if takeover is not None:
+        monkeypatch.setenv("HUGIN_TAKEOVER", takeover)
+
+    card = _payload(_call(store, "board_create_card", {"title": "Fix parser", "auto_start": True}))["card"]
+
+    assert (card["parent_id"], card["origin"], card["trust"], card["status"]) == ("HUG-1", origin, trust, status)
+
+
+@pytest.mark.parametrize("extra", [{"title": "force push the release branch"}, {"origin": "web"}])
+def test_takeover_keeps_the_user_direct_guardrails(
+    store: BoardStore, monkeypatch: pytest.MonkeyPatch, extra: dict[str, str]
+) -> None:
+    store.create_card(card_id="HUG-1", title="lead", status=CardStatus.BLOCKED)
+    monkeypatch.setenv("HUGIN_CARD_ID", "HUG-1")
+    monkeypatch.setenv("HUGIN_TAKEOVER", "1")
+
+    card = _payload(_call(store, "board_create_card", {"title": "t", "auto_start": True, **extra}))["card"]
+
+    assert card["status"] == "awaiting_approval"
+
+
+def test_takeover_fan_out_is_capped_and_a_child_card_cannot_nest(
+    store: BoardStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.create_card(card_id="HUG-1", title="lead", status=CardStatus.BLOCKED)
+    monkeypatch.setenv("HUGIN_CARD_ID", "HUG-1")
+    monkeypatch.setenv("HUGIN_TAKEOVER", "1")
+    children = [_payload(_call(store, "board_create_card", {"title": f"c{i}"}))["card"] for i in range(8)]
+    assert "max_children_per_parent" in _call(store, "board_create_card", {"title": "c8"})["error"]["message"]
+
+    monkeypatch.setenv("HUGIN_CARD_ID", children[0]["id"])
+    assert "1-level" in _call(store, "board_create_card", {"title": "t"})["error"]["message"]
+    sibling_of_lead = _call(store, "board_create_card", {"title": "top", "parent_id": None})
+    assert _payload(sibling_of_lead)["card"]["parent_id"] is None
+
+
+@pytest.mark.parametrize("playbook", ["prompts/research.md", "prompts/orchestrate.md"])
+def test_shipped_playbooks_load(playbook: str) -> None:
+    assert load_prompt_text(playbook, repo_defaults_dir())

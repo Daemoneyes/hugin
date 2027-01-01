@@ -11,6 +11,8 @@ from hugin.card_types import card_type_for
 
 # Environment variable naming the card a worker process (and its MCP server) belongs to.
 CARD_ID_ENV = "HUGIN_CARD_ID"
+# "1" marks a human-present Take Over session; worker launches blank it so it is never inherited.
+TAKEOVER_ENV = "HUGIN_TAKEOVER"
 DEFAULT_PLAYBOOK = "prompts/implement.md"
 REVIEW_PLAYBOOK = "prompts/review.md"
 ISOLATION_MODES = ("ephemeral", "mergeable", "direct")

@@ -65,6 +65,7 @@ flowchart TB
 ### 3.1b 1-Level Subtask Rules (`parent_id` + `depends_on_ids`)
 - **Strict 1-Level Cap (No Jira Trees)**: Single-PR steps (*read → edit → test → lint*) stay as milestones inside 1 card. Subtasks (`parent_id`, max depth = 1) are created only for independent PRs/repos, genuinely parallel discovery spikes, or staged migrations.
 - **Worker-Spawned Children**: When `HUGIN_CARD_ID` is set, `board_create_card` forces `parent_id` to the worker's own card (`origin=agent_derived, trust=medium`), inherits `workspace_dir`, and allows `auto_start` only for isolated `ephemeral` children.
+- **Take Over Children**: A Take Over command sets `HUGIN_CARD_ID` and `HUGIN_TAKEOVER=1`. There `board_create_card` defaults an omitted `parent_id` to the taken-over card and applies the human rules (`user_direct/high`, trust red-lines still apply), so `mergeable` children may `auto_start`; the fan-out cap still applies. Worker launches blank `HUGIN_TAKEOVER`. Focusing a still-live worker session does not change its environment, so it stays unattended.
 - **Automatic Fan-In Unblocking**: When every prerequisite in `card_dependencies` reaches `done` or `archived`, any `blocked` dependent with an empty `blocked_reason` atomically transitions to `running`.
 
 ### 3.2 Headless Model Assignment & Complexity Tiers (`hugin.toml`)
