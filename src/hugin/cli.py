@@ -272,12 +272,22 @@ def _install_omp_integration(db_path: Path) -> dict[str, Any]:
         skill_dst.unlink()
     if skill_src.exists() and not skill_dst.exists():
         os.symlink(skill_src, skill_dst)
+
+    cli_src = Path(sys.executable).parent / "hugin"
+    cli_dst = Path.home() / ".local" / "bin" / "hugin"
+    cli_dst.parent.mkdir(parents=True, exist_ok=True)
+    if cli_dst.is_symlink():
+        cli_dst.unlink()
+    if cli_src.exists() and not cli_dst.exists():
+        os.symlink(cli_src, cli_dst)
     return {
         "mcp_json": str(mcp_path),
         "extension_link": str(ext_dst),
         "extension_target": str(ext_src),
         "skill_link": str(skill_dst),
         "skill_target": str(skill_src),
+        "cli_link": str(cli_dst),
+        "cli_target": str(cli_src),
     }
 
 
