@@ -6,7 +6,7 @@
 #   hold_in_review          passing AI evidence stops in needs_review instead of done
 #   auto_review_eligible    review.mode = "auto" may spawn a Review child card
 #   allow_spawn_children    declared for orchestration; not enforced yet
-#   ui_template             declared for the dashboard; not consumed yet
+#   ui_template             dashboard card detail view: spike | orch | code | rca | review (other values: code)
 
 # Tool allow-list per policy. "full" is unrestricted and is the only policy that may be empty.
 [tool_policies]

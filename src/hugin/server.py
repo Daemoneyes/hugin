@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,11 +16,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from hugin.adapters import build_handoff_brief
-from hugin.card_types import load_card_types
+from hugin.card_types import CardTypeSpec, card_type_for, load_card_types
 from hugin.config import RuntimeSettings, load_presets, load_settings
 from hugin.models import DEFAULT_PLAYBOOK, MERGE_RESOLVE_ATTEMPTS, Card, CardStatus, Priority, TrustLevel
 from hugin.notifications import notify_human
-from hugin.report import render_markdown, result_view
+from hugin.report import rca_highlights, render_markdown, result_view, review_findings
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore
 
@@ -137,9 +138,15 @@ class HuginHTTPServer(ThreadingHTTPServer):
             for q in dead:
                 self._subscribers.remove(q)
 
+    def card_spec(self, card: Card) -> CardTypeSpec:
+        return card_type_for(
+            card.inject_prompt, self.config_dir, review_playbook=self.settings.review.playbook
+        )
+
     def _card_view(self, card: Card) -> dict[str, Any]:
         tl = self.store.list_timeline(card.id)
         data = card.to_dict(timeline=tl)
+        data["ui_template"] = self.card_spec(card).ui_template
         data["description_html"] = render_markdown(card.description)
         data["description_long"] = (
             len(card.description) > LONG_BRIEF_CHARACTERS or card.description.count("\n") > LONG_BRIEF_LINES
@@ -173,6 +180,7 @@ class HuginHTTPServer(ThreadingHTTPServer):
             "isolations": DEFAULT_ISOLATIONS,
             "projects": [project.to_dict() for project in self.store.list_projects()],
             "merge_attempts": MERGE_RESOLVE_ATTEMPTS,
+            "card_types": {spec.name: asdict(spec) for spec in load_card_types(self.config_dir).values()},
         }
 
 
@@ -255,10 +263,13 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                 return
             p = Path(card.last_output_path)
             content = p.read_text(encoding="utf-8") if p.exists() else ""
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "path": str(p), "content": content, "html": render_markdown(content)},
-            )
+            payload = {"ok": True, "path": str(p), "content": content, "html": render_markdown(content)}
+            template = self.server.card_spec(card).ui_template
+            if template == "review":
+                payload["review"] = review_findings(content)
+            elif template == "rca":
+                payload["rca"] = rca_highlights(content)
+            self._send_json(HTTPStatus.OK, payload)
             return
         if path == "/api/events":
             self.close_connection = True
@@ -314,6 +325,7 @@ class _HuginRequestHandler(BaseHTTPRequestHandler):
                     model_override=str(body.get("model_override", "")),
                     inject_prompt=str(body.get("inject_prompt", DEFAULT_PLAYBOOK)),
                     isolation=body.get("isolation"),
+                    depends_on_ids=body.get("depends_on_ids"),
                 )
                 extra_resp["card"] = card.to_dict()
                 self.server.broadcast("state", {"toast": f"Created {card.id}"})
