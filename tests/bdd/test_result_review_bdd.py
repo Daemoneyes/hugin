@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from typing import Any, cast
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
+from hugin.config import ReviewSettings
 from hugin.models import TrustLevel
 from hugin.server import HuginHTTPServer
 from hugin.store import BoardStore
@@ -456,12 +458,27 @@ def post_deep_review(review: ReviewCtx) -> None:
     review.state = review.post("/api/action", {"kind": "deep_review", "card_id": CARD_ID})
 
 
+@when("the dashboard posts a 2nd model debate action")
+def post_debate_review(review: ReviewCtx) -> None:
+    # Pin one model: the host hugin.toml may configure a second one.
+    review.server.settings.review = ReviewSettings()
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        review.post("/api/action", {"kind": "debate_review", "card_id": CARD_ID})
+    review.state = json.loads(refused.value.read())
+
+
+@then(parsers.parse('the action is refused because of "{reason}"'))
+def action_refused(review: ReviewCtx, reason: str) -> None:
+    assert reason in review.state["message"]
+
+
 @then("the state contains a DEEP child with the deep review preset and prompt")
 def deep_review_child(review: ReviewCtx) -> None:
     child_id = review.state["child_card_id"]
     state = review.get("/api/state")
     child = next(card for card in state["cards"] if card["id"] == child_id)
     assert child["parent_id"] == CARD_ID
+    assert child["review_of"] == CARD_ID
     assert child["priority"] == "DEEP"
     assert child["model_override"] == "github-copilot/gpt-6.2-sol-1m"
     assert child["inject_prompt"] == "prompts/review.md"

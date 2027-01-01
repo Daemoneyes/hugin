@@ -65,7 +65,7 @@ Independent code review runs as a **read-only `ephemeral` Review child card** us
 [review]
 check_cmd = ""
 mode = "on_demand"                                # "off" | "on_demand" | "auto"
-models = ["github-copilot/gpt-6.2-sol-1m"]        # add a 2nd model for future adversarial debate
+models = ["github-copilot/gpt-6.2-sol-1m"]        # models[0] reviews; models[1] only on "2nd Model Debate"
 playbook = "prompts/review.md"
 max_debate_rounds = 3
 auto_min_diff_lines = 120
@@ -80,6 +80,16 @@ api_style = "openai"                              # "openai" | "single_token"
 timeout_seconds = 5.0
 confidence_threshold = 0.65
 ```
+
+Review cost tiers:
+
+| Tier | Trigger | Model |
+|---|---|---|
+| L0 | default `mode = "on_demand"`: nothing is spawned | none |
+| L1 | Dashboard **Deep Review** (or `mode = "auto"` triage) | `models[0]` |
+| L2 | Dashboard **2nd Model Debate** only, never automatic (one pass; no multi-round loop yet) | `models[1]` |
+
+A Review card records the audited card in `review_of` and sits under the root of that card's tree (`parent_id`), so the tree stays one level deep. Review cards do not count toward `max_children_per_parent`.
 
 - **Simple changes** self-review on the worker card via structured `decisions` and summary.
 - **Complex or risky changes** (Fast Path: `deep` preset, `decision_ack_required`, or diff >= thresholds; grey zone: `[decision]` model; or Dashboard **Deep Review** button) spawn an independent read-only Review child card (`--no-tools --tools=read,grep,glob`).

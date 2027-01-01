@@ -100,6 +100,11 @@ Feature: Result / Review card
     When the dashboard posts a deep review action
     Then the state contains a DEEP child with the deep review preset and prompt
 
+  Scenario: A 2nd Model Debate is refused without a second review model
+    Given a card ready for review with summary "Ready for debate"
+    When the dashboard posts a 2nd model debate action
+    Then the action is refused because of "second model"
+
   Scenario: Review playbooks have distinct responsibilities
     When the review prompt files are loaded
     Then review.md is the code-review playbook

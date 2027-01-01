@@ -14,7 +14,7 @@ from pytest_bdd import given, parsers, scenarios, then, when
 from hugin.adapters import MockAdapter, WorkerRunResult
 from hugin.config import DecisionSettings, ReviewSettings, RuntimeSettings
 from hugin.decision import DecisionChoice, DecisionClient, StaticDecisionClient
-from hugin.models import Card, CardStatus
+from hugin.models import Card, CardStatus, TrustLevel
 from hugin.runner import WorkerRunner
 from hugin.store import BoardStore, SimulatedClock
 from hugin.workspaces import OvnfsManager
@@ -82,7 +82,7 @@ class GateCtx:
         return card
 
     def review_children(self) -> list[Card]:
-        return [c for c in self.store.list_cards() if c.parent_id == CARD]
+        return [c for c in self.store.list_cards() if c.review_of == CARD]
 
 
 @pytest.fixture
@@ -151,6 +151,95 @@ def given_queue(ctx: GateCtx) -> None:
     (checkout / "other.txt").write_text("x\n", encoding="utf-8")
     ctx.store.set_active_workspace("HUG-2", checkout_path=str(checkout), provider="ovnfs")
     ctx.store.mark_needs_review(card_id="HUG-2", commit_sha="non-git", test_cmd="gates", summary="done")
+
+
+def _ready(ctx: GateCtx, card_id: str, parent_id: str | None = None) -> None:
+    ctx.store.create_card(card_id=card_id, title="Change", parent_id=parent_id, status=CardStatus.RUNNING)
+    ctx.store.mark_needs_review(card_id=card_id, commit_sha="non-git", test_cmd="gates", summary="done")
+
+
+@given("a top-level card ready for review")
+def given_top(ctx: GateCtx) -> None:
+    _ready(ctx, CARD)
+
+
+@given("a sub-card ready for review with a human constraint")
+def given_sub(ctx: GateCtx) -> None:
+    ctx.store.create_card(card_id="HUG-9", title="Epic", status=CardStatus.RUNNING)
+    _ready(ctx, CARD, parent_id="HUG-9")
+    ctx.store.append_timeline(CARD, kind="human", actor="You", text="keep the API stable", trust=TrustLevel.HIGH)
+
+
+@given(parsers.parse('automatic review mode with models "{first}" and "{second}"'))
+def given_two_models(ctx: GateCtx, first: str, second: str) -> None:
+    ctx.review = ReviewSettings(mode="auto", models=[first, second])
+
+
+def _review(ctx: GateCtx, *, debate: bool = False) -> None:
+    child = ctx.runner.spawn_review_child(CARD, debate=debate)
+    ctx.runner.wait_for(child.id, timeout=WAIT_SECONDS)
+
+
+@when("the human requests a Deep Review")
+def when_deep_review(ctx: GateCtx) -> None:
+    _review(ctx)
+
+
+@when("the human starts a 2nd Model Debate")
+def when_debate(ctx: GateCtx) -> None:
+    _review(ctx, debate=True)
+
+
+@when("a standalone external PR review card is created")
+def when_standalone(ctx: GateCtx) -> None:
+    ctx.store.create_card(card_id=CARD, title="Review external PR", inject_prompt="prompts/review.md")
+
+
+@then("it has no parent and reviews no card")
+def then_standalone(ctx: GateCtx) -> None:
+    data = ctx.card().to_dict()
+    assert (data["parent_id"], data["review_of"]) == (None, None)
+
+
+@then("the review card is a sibling of the target and reviews it")
+def then_sibling(ctx: GateCtx) -> None:
+    [review] = ctx.review_children()
+    assert (review.parent_id, review.to_dict()["review_of"]) == ("HUG-9", CARD)
+    parents = {c.id: c.parent_id for c in ctx.store.list_cards()}
+    assert all(parents[p] is None for p in parents.values() if p is not None)
+
+
+@then("the review card is a child of the target and reviews it")
+def then_child(ctx: GateCtx) -> None:
+    [review] = ctx.review_children()
+    assert (review.parent_id, review.review_of) == (CARD, CARD)
+
+
+@then("the reviewer prompt carries the target's human constraint")
+def then_prompt(ctx: GateCtx) -> None:
+    [review] = ctx.review_children()
+    prompt = ctx.runner._build_prompt(review, handoff=None, provider="mock", cwd=ctx.main)
+    assert "keep the API stable" in prompt
+
+
+@then(parsers.parse('the review cards use models "{models}"'))
+def then_models(ctx: GateCtx, models: str) -> None:
+    wait_until(lambda: not ctx.runner._active_runs)
+    assert sorted(c.model_override for c in ctx.review_children()) == models.split(", ")
+
+
+@then(parsers.parse('a 2nd Model Debate is refused because of "{reason}"'))
+def then_debate_refused(ctx: GateCtx, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        ctx.runner.spawn_review_child(CARD, debate=True)
+    assert not ctx.review_children()
+
+
+@then("the root parent still accepts a second worker sub-card under a cap of 2")
+def then_cap(ctx: GateCtx) -> None:
+    ctx.store.create_card(title="More work", parent_id="HUG-9", max_siblings=2)
+    with pytest.raises(ValueError, match="max_children_per_parent"):
+        ctx.store.create_card(title="Too much", parent_id="HUG-9", max_siblings=2)
 
 
 @when("the worker finishes its turn")
