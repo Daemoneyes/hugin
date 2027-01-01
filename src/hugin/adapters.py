@@ -221,6 +221,10 @@ class OmpAdapter(InteractiveHarnessAdapter):
     def live(self) -> bool:
         return self._live and self._dry_run_result is None
 
+    @property
+    def config_dir(self) -> Path | None:
+        return self._config_dir
+
     def _resolve_preset(self, preset_name: str) -> PresetSpec | None:
         presets = load_presets(self._config_dir)
         return presets.get(preset_name)

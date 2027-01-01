@@ -126,7 +126,7 @@ class RecordingSessionBackend(SessionBackend):
     def __init__(self) -> None:
         self.stopped: list[str] = []
 
-    def can_start(self) -> bool:
+    def can_start(self, card: Card) -> bool:
         return True
 
     def start(

@@ -42,9 +42,17 @@ describe("Hugin OMP watch helpers", () => {
     expect(duplicate).toHaveLength(0);
   });
 
-  test("extracts created card IDs from MCP text and structured details", () => {
-    expect(extractCreatedCardIds({ id: "HUG-5", ok: true })).toEqual(["HUG-5"]);
-    expect(extractCreatedCardIds([{ type: "text", text: '{"card":{"id":"HUGIN-36"}}' }])).toEqual(["HUGIN-36"]);
+  test("extracts only the payload card ID from MCP text and structured details", () => {
+    expect(extractCreatedCardIds({ card: { id: "HUG-5" }, depends_on_ids: ["HUG-1"], description: "Fix GLCP-123" })).toEqual(["HUG-5"]);
+    expect(extractCreatedCardIds([{ type: "text", text: '{"card":{"id":"HUGIN-36"},"depends_on_ids":["HUG-1"],"description":"UTF-8"}' }])).toEqual(["HUGIN-36"]);
+    expect(extractCreatedCardIds({ card: { id: "HUG-5", description: "GLCP-123" }, depends_on_ids: ["HUG-1"] })).toEqual(["HUG-5"]);
+    expect(extractCreatedCardIds({ description: "GLCP-123" })).toEqual([]);
+  });
+
+  test("watch callback source re-checks autoWatchBlocked after pending fetch", async () => {
+    const source = await Bun.file(new URL("./index.ts", import.meta.url)).text();
+    expect(source).toContain("void fetchState().then((state) => {");
+    expect(source).toContain("if (autoWatchBlocked) return;");
   });
 
   test("parses SSE frames across chunk boundaries", () => {

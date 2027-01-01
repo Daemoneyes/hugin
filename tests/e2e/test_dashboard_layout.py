@@ -78,7 +78,7 @@ setTimeout(() => {
       queueGroup = node.querySelector(':scope > span')?.textContent.trim() || null;
       queueGroups[queueGroup] = [];
     } else if (queueGroup && node.classList.contains('q-item')) {
-      queueGroups[queueGroup].push({text: node.textContent, parentBadges: [...node.querySelectorAll('.parent-badge')].map(n => n.textContent.trim())});
+      queueGroups[queueGroup].push({text: node.textContent, nested: node.classList.contains('q-subcard'), parentBadges: [...node.querySelectorAll('.parent-badge')].map(n => n.textContent.trim())});
     }
   }
   // Content of a box that scrolls on its own (code block, table) is reachable, so it is not clipped.
@@ -248,6 +248,9 @@ def test_done_parent_surfaces_blocked_and_review_children(tmp_path: Path) -> Non
     review = layout["queueGroups"]["Needs Review"]
     assert any("HUG-B" in item["text"] and "Parent: HUG-P" in item["parentBadges"] for item in blocked)
     assert any("HUG-R" in item["text"] and "Parent: HUG-P" in item["parentBadges"] for item in review)
+    assert sum("HUG-B" in item["text"] for item in blocked) == 1
+    assert sum("HUG-R" in item["text"] for item in review) == 1
+    assert not any(item.get("nested") and ("HUG-B" in item["text"] or "HUG-R" in item["text"]) for item in blocked + review)
 
 
 @when("the user switches to Board")

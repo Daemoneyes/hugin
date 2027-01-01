@@ -564,7 +564,7 @@ class WorkerRunner:
                 )
                 cwd, provider, fallback_note = resolved.path, resolved.provider, resolved.fallback_note
 
-            backend = next(b for b in self.backends if b.can_start())
+            backend = next(b for b in self.backends if b.can_start(card))
             self.store.set_active_workspace(card_id, checkout_path=str(cwd), provider=provider)
             prompt = self._build_prompt(
                 card,
