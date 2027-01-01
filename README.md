@@ -35,7 +35,7 @@ To register Hugin with OMP, run `uv run hugin install-omp`. This exposes the 7 H
 
 Semantic isolation modes are `ephemeral` (auto-cleaned on Done/Reject), `mergeable` (reviewable and mergeable via Merge Queue), and `direct` (host workspace). Workspace providers resolve in `workspaces.toml` `fallback_order` (`ovnfs`, `git_worktree`, `direct`).
 
-When Tern is reachable, each live worker runs as an interactive session named `hugin-<card>` in Tern's sidebar. **Take Over** focuses a live session without stopping it; if the session has ended, Hugin moves a running card to `blocked` and reopens the card's harness session. Without Tern, workers run as headless subprocesses. Completion never depends on the terminal: it comes from MCP evidence or the `.turn.json` report written on `session_stop`.
+When Tern is reachable, each live worker runs as an interactive session named `<project>/<tag>-<slug>--<CARD-ID>` (for example `billing/fix-rbac-cache-ttl--HUG-12`) in Tern's sidebar; sessions named `hugin-<card>` by earlier releases are still recognized. **Take Over** focuses a live session without stopping it; if the session has ended, Hugin moves a running card to `blocked` and reopens the card's harness session. Without Tern, workers run as headless subprocesses. Completion never depends on the terminal: it comes from MCP evidence or the `.turn.json` report written on `session_stop`.
 
 ## Card lifecycle
 

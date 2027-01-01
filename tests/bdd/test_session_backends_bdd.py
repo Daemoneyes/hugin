@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -103,6 +104,11 @@ def running_card_long(ctx: SessionCtx, card_id: str) -> None:
     running_card(ctx, card_id)
 
 
+@given(parsers.parse('a Tern session "{name}" left by an earlier release'))
+def leftover_session(ctx: SessionCtx, name: str) -> None:
+    subprocess.run(["tern", "new", "session", name, "--cwd", str(ctx.root), "--json", "--", "fake-agent"], check=True)
+
+
 @when(parsers.parse('the card "{card_id}" is dispatched'))
 def dispatch(ctx: SessionCtx, card_id: str) -> None:
     ctx.runner.dispatch(card_id)
@@ -122,21 +128,21 @@ def session_runs_worker(ctx: SessionCtx, name: str) -> None:
 
 @when(parsers.parse('the Tern worker finishes its turn with "{text}"'))
 def finish_turn(ctx: SessionCtx, text: str) -> None:
-    ctx.wait_session("hugin-hug-1")
-    ctx.doubles.tern.finish_turn("hugin-hug-1", text=text)
+    ctx.wait_session("hug/fix-race--HUG-1")
+    ctx.doubles.tern.finish_turn("hug/fix-race--HUG-1", text=text)
     ctx.runner.wait_for("HUG-1", timeout=10.0)
 
 
 @when(parsers.parse('the Tern worker turn ends with the error "{error}"'))
 def turn_errors(ctx: SessionCtx, error: str) -> None:
-    ctx.wait_session("hugin-hug-1")
-    ctx.doubles.tern.finish_turn("hugin-hug-1", stop_reason="error", error=error)
+    ctx.wait_session("hug/fix-race--HUG-1")
+    ctx.doubles.tern.finish_turn("hug/fix-race--HUG-1", stop_reason="error", error=error)
 
 
 @when(parsers.parse("the Tern worker process exits with status {status:d}"))
 def process_exits(ctx: SessionCtx, status: int) -> None:
-    ctx.wait_session("hugin-hug-1")
-    ctx.doubles.tern.exit_process("hugin-hug-1", status)
+    ctx.wait_session("hug/fix-race--HUG-1")
+    ctx.doubles.tern.exit_process("hug/fix-race--HUG-1", status)
 
 
 @when(parsers.parse('the Tern session "{name}" is closed by the human'))
@@ -148,27 +154,32 @@ def human_closes(ctx: SessionCtx, name: str) -> None:
 
 @when("the human moves the Tern worker to another window")
 def move_worker(ctx: SessionCtx) -> None:
-    ctx.wait_session("hugin-hug-1")
-    ctx.doubles.tern.move_to_window("hugin-hug-1", "2")
+    ctx.wait_session("hug/fix-race--HUG-1")
+    ctx.doubles.tern.move_to_window("hug/fix-race--HUG-1", "2")
 
 
 @when(parsers.parse('the human takes over "{card_id}"'))
 def take_over(ctx: SessionCtx, card_id: str) -> None:
     if ctx.headless_argv is None and ctx.status(card_id) == "running":
-        ctx.wait_session("hugin-hug-1")
+        ctx.wait_session("hug/fix-race--HUG-1")
     ctx.takeover = ctx.runner.takeover_card(card_id)
 
 
 @when(parsers.parse('the worker submits passing evidence for "{card_id}"'))
 def submit_evidence(ctx: SessionCtx, card_id: str) -> None:
-    ctx.wait_session("hugin-hug-1")
+    ctx.wait_session("hug/fix-race--HUG-1")
     ctx.store.submit_evidence(card_id=card_id, commit_sha="abc", test_cmd="pytest", exit_code=0, summary="green")
 
 
 @when(parsers.parse('the human blocks "{card_id}"'))
 def block(ctx: SessionCtx, card_id: str) -> None:
-    ctx.wait_session("hugin-hug-1")
+    ctx.wait_session("hug/fix-race--HUG-1")
     ctx.runner.block_card(card_id, reason="waiting")
+
+
+@when(parsers.parse('the sessions of "{card_id}" are ended'))
+def end_sessions(ctx: SessionCtx, card_id: str) -> None:
+    ctx.runner.stop_worker(card_id)
 
 
 @when(parsers.parse('the human unblocks "{card_id}" with "{note}"'))
