@@ -409,7 +409,7 @@ function renderQueueGroup(title, items){
     const quickDone=c.status==='needs_review'?`<button class="btn btn-ok" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();doAction('${canMerge(c)?'merge_done':'force_done'}','${esc(c.id)}')">✓ ${quickLabel}</button>`:'';
     const blkHint=c.status==='blocked'&&blockedWhy(c)?`<div class="q-meta" style="color:var(--p1)">⏸ ${esc(blockedWhy(c))}</div>`:'';
     const modelTag=c.model_override?c.model_override.split('/').pop():c.preset;
-    const root=`<div class="q-item kind-${esc(c.kind||'CHORE')} ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${MERGE_PHASES[c.status]?c.status:''} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(modelTag)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta">${statusPill(c)}${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}</div></div>`;
+    const root=`<div class="q-item kind-${esc(c.kind||'CHORE')} ${c.status==='needs_review'?'review':c.priority==='P0'?'p0':c.priority==='P1'?'p1':c.priority==='P2'?'p2':c.priority==='P3'?'p3':'deep'} ${MERGE_PHASES[c.status]?c.status:''} ${c.status==='done'?'done':''} ${c.dimmed?'dimmed':''} ${SELECTED_ID===c.id?'selected':''}" onclick="SELECTED_ID='${esc(c.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${priorityBadge(c.priority)}<span class="q-id">${esc(c.id)} · ${esc(modelTag)}</span></div>${quickDone}</div><div class="q-title">${esc(c.title)}</div>${blkHint}<div class="q-meta">${statusPill(c)}${c.active_provider?`<span>${esc(c.active_provider)}</span>`:''}${c.parent_id?`<span class="pill parent-badge">Parent: ${esc(c.parent_id)}</span>`:''}</div></div>`;
     const children=STATE.cards.filter(ch=>ch.parent_id===c.id).map(ch=>`<div class="q-item q-subcard ${SELECTED_ID===ch.id?'selected':''}" style="margin-left:16px" onclick="SELECTED_ID='${esc(ch.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${statusPill(ch)}${priorityBadge(ch.priority)}<span class="q-id">${esc(ch.id)}</span></div></div><div class="q-title">${esc(ch.title)}</div></div>`).join('');
     return root+children;
   }).join('');
@@ -417,10 +417,12 @@ function renderQueueGroup(title, items){
 function renderQueue(){
   const el=document.getElementById('queuePane');
   const roots=STATE.cards.filter(c=>!c.parent_id);
-  const review=roots.filter(c=>c.status==='needs_review');
+  const bubbled=STATE.cards.filter(c=>c.parent_id!=null&&(c.status==='needs_review'||c.status==='blocked'));
+  const parentStatus=id=>STATE.cards.find(p=>p.id===id)?.status;
+  const review=roots.filter(c=>c.status==='needs_review').concat(bubbled.filter(c=>c.status==='needs_review'&&parentStatus(c.parent_id)!=='needs_review'));
   const merging=roots.filter(c=>MERGE_PHASES[c.status]);
   const active=roots.filter(c=>c.status==='running');
-  const blocked=roots.filter(c=>c.status==='blocked');
+  const blocked=roots.filter(c=>c.status==='blocked').concat(bubbled.filter(c=>c.status==='blocked'&&parentStatus(c.parent_id)!=='blocked'));
   const done=roots.filter(c=>c.status==='done');
   el.innerHTML=renderQueueGroup('Needs Review',review)+renderQueueGroup('Merge Queue',merging)+renderQueueGroup('Running',active)+renderQueueGroup('Blocked',blocked)+renderQueueGroup('Done',done);
 }
