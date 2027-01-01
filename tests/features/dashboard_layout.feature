@@ -60,3 +60,41 @@ Feature: Card detail layout
       | width |
       | 1280  |
       | 900   |
+
+  Scenario: The state API exposes the card type registry
+    Given a served board with cards of every card type
+    When the state API is read
+    Then it lists every card type with its dashboard template
+
+  Scenario: Every card type renders its own detail template
+    Given a served board with cards of every card type
+    When each card is selected in a real browser
+    Then the spike card shows its verdict and inline report with section chips and three exits
+    And the spike card hides merge and diff controls
+    And the spike card with subtasks shows the task graph and Approve All Waiting
+    And the orchestrator card shows the task graph with review badges
+    And the implementation card shows the linked review verdicts above Merge & Done
+    And the RCA card highlights root cause and evidence and offers a fix card
+    And an RCA card never shows the merge banner
+    And the review card shows a verdict banner, findings grouped by severity and the 2nd model debate
+
+  Scenario: The task graph selects a child and approves all waiting children
+    Given a served board with cards of every card type
+    When a graph node is clicked and then Approve All Waiting
+    Then the clicked child is previewed
+    And every waiting child of that card is approved
+
+  Scenario: Follow-up cards are spawned from spike and RCA cards
+    Given a served board with cards of every card type
+    When a next card is spawned from the spike and a fix card from the RCA
+    Then both new cards wait for approval and depend on their source card
+
+  Scenario Outline: Buttons and badges stay readable in the <theme> theme
+    Given a served board with cards of every card type
+    When every card is inspected in the <theme> theme
+    Then no button or badge text falls below the readable contrast ratio
+
+    Examples:
+      | theme    |
+      | midnight |
+      | daylight |

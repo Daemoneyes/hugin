@@ -1,4 +1,4 @@
-"""E2E: lay the dashboard out in headless Chrome and measure the card detail for horizontal clipping."""
+"""E2E: drive the dashboard in headless Chrome: layout, per-card-type detail templates and task graph."""
 
 from __future__ import annotations
 
@@ -8,20 +8,32 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.request import urlopen
 
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
+import hugin.server
+from hugin.config import ReviewSettings, RuntimeSettings, repo_defaults_dir
+from hugin.models import Card, CardStatus
 from hugin.report import render_markdown
-from hugin.server import DASHBOARD_HTML
+from hugin.server import DASHBOARD_HTML, STATIC_DIR, HuginHTTPServer
+from hugin.store import BoardStore
 
 scenarios("../features/dashboard_layout.feature")
 
 BROWSER_TIMEOUT_SECONDS = 20
 # Virtual time granted to the page to fetch the stubbed state and render before the DOM is dumped.
 SETTLE_VIRTUAL_MILLISECONDS = 1000
+# Upper bound for a scripted walk through the served board; the virtual clock skips idle time.
+SCRIPT_VIRTUAL_MILLISECONDS = 30_000
+# WCAG AA contrast ratio for normal-size text.
+READABLE_CONTRAST = 4.5
 # Subpixel rounding tolerance for bounding box comparisons.
 EDGE_TOLERANCE_PIXELS = 0.5
 MACOS_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -280,3 +292,492 @@ def actions_below_title(layout: dict[str, Any]) -> None:
     assert layout["actionsTop"] >= layout["headingBottom"]
     # Five actions fit on far fewer lines than one button per line.
     assert len({round(center) for center in layout["buttonCenters"]}) <= 2
+
+
+# --- Served board: the real server and store, driven by a script inside the page -------------------
+
+SPIKE_REPORT = """## Verdict
+Adopt option B.
+
+## Primary Evidence
+`src/x.py:10` shows the call.
+
+## Options Matrix
+| option | risk |
+| - | - |
+| B | low |
+"""
+LONG_HEADING = "Rollback plan for " + "very_long_module_name_" * 12
+REVIEW_REPORT = """## Actionable findings
+
+### [Low] Stale comment
+- **Location:** `a.py:3`
+
+### Race on retry
+- **Location:** `b.py:9`
+- **Severity:** High
+
+## High-Risk Evidence Certificate
+Premise: retries are exclusive.
+"""
+CLEAN_REPORT = """## Actionable findings
+
+No actionable findings.
+"""
+RCA_REPORT = """## Symptom
+Requests time out.
+
+## Root Cause
+The pool is never released.
+
+## Evidence
+`pool.py:42` returns early.
+"""
+
+
+class _MergeOnlyRunner:
+    """Runner double: reports mergeable checkouts and never starts a worker."""
+
+    on_update = None
+
+    def is_mergeable(self, card: Card) -> bool:
+        return (
+            card.status == CardStatus.NEEDS_REVIEW
+            and card.isolation == "mergeable"
+            and bool(card.active_checkout_path)
+        )
+
+    def dispatch_unclaimed_running_cards(self) -> int:
+        return 0
+
+
+@dataclass
+class Board:
+    store: BoardStore
+    server: HuginHTTPServer
+    tmp_path: Path
+    state: dict[str, Any]
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+
+def _seed(store: BoardStore, tmp_path: Path, review: ReviewSettings) -> None:
+    def add(card_id: str, title: str, playbook: str, **fields: Any) -> None:
+        fields.setdefault("status", CardStatus.RUNNING)
+        store.create_card(card_id=card_id, title=title, inject_prompt=f"prompts/{playbook}.md", **fields)
+
+    def finish(card_id: str, report: str = "", *, checkout: bool = False, **evidence: Any) -> None:
+        if checkout:
+            store.set_active_workspace(card_id, checkout_path=str(tmp_path), provider="ovnfs")
+        if report:
+            path = tmp_path / f"{card_id}.md"
+            path.write_text(report, encoding="utf-8")
+            store.set_output_path(card_id, str(path))
+        store.submit_evidence(
+            card_id=card_id,
+            commit_sha="abc1234",
+            test_cmd="pytest -q",
+            exit_code=0,
+            summary=f"summary of {card_id}",
+            **evidence,
+        )
+
+    decision = {
+        "category": "assumption",
+        "choice": "Option B",
+        "alternatives": "Option A",
+        "reason": "Smaller",
+        "risk": "Low",
+        "needs_human_ack": True,
+    }
+    add("HUG-1", "Compare cache options", "research")
+    finish("HUG-1", f"{SPIKE_REPORT}\n## {LONG_HEADING}\nRevert.\n", diff_stat=" src/x.py | 2 +-", decisions=[decision])
+    add("HUG-2", "Explore rollout", "research")
+    finish("HUG-2", SPIKE_REPORT)
+    waiting = CardStatus.AWAITING_APPROVAL
+    add("HUG-3", "Spike follow-up one", "research", parent_id="HUG-2", status=waiting)
+    add("HUG-4", "Spike follow-up two", "research", parent_id="HUG-2", status=waiting, depends_on_ids=["HUG-3"])
+    add("HUG-5", "Ship the importer", "orchestrate")
+    finish("HUG-5")
+    add("HUG-6", 'Add "parser" [v2] <b>', "implement", parent_id="HUG-5")
+    finish("HUG-6", checkout=True)
+    add("HUG-7", "Add writer", "implement", parent_id="HUG-5", status=waiting)
+    add("HUG-8", "Verify importer", "verifier", parent_id="HUG-5", status=waiting, depends_on_ids=["HUG-7"])
+    store.create_review_card("HUG-6", review)  # HUG-9
+    add("HUG-10", "Add retry budget", "implement")
+    finish("HUG-10", checkout=True)
+    store.create_review_card("HUG-10", review)  # HUG-11
+    finish("HUG-11", REVIEW_REPORT)
+    store.create_review_card("HUG-10", review, debate=True)  # HUG-12
+    finish("HUG-12", CLEAN_REPORT)
+    add("HUG-13", "Why do requests time out", "rca")
+    finish("HUG-13", RCA_REPORT)
+    add("HUG-14", "RCA already queued", "rca", isolation="mergeable")
+    finish("HUG-14", checkout=True)
+    store.begin_merge("HUG-14")
+
+
+@given("a served board with cards of every card type", target_fixture="board")
+def served_board(tmp_path: Path) -> Iterator[Board]:
+    review = ReviewSettings(mode="on_demand", models=["provider/one", "provider/two"])
+    store = BoardStore(tmp_path / "board.sqlite", config_dir=repo_defaults_dir())
+    _seed(store, tmp_path, review)
+    server = HuginHTTPServer(
+        ("127.0.0.1", 0),
+        store=store,
+        runner=_MergeOnlyRunner(),  # type: ignore[arg-type]
+        config_dir=repo_defaults_dir(),
+        settings=RuntimeSettings(review=review),
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield Board(store=store, server=server, tmp_path=tmp_path, state={})
+    server.shutdown()
+    server.server_close()
+
+
+_PAGE_HELPERS = """<script>
+window.EventSource = class { addEventListener() {} };
+window.setInterval = () => 0;
+</script>
+"""
+
+_PAGE_SCRIPT = """<script>
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const until = async predicate => {
+  for (let attempt = 0; attempt < 100; attempt++) { const found = predicate(); if (found) return found; await sleep(50); }
+  throw new Error('condition not reached: ' + predicate);
+};
+const $ = selector => document.querySelector('#detailPane ' + selector);
+const $$ = selector => [...document.querySelectorAll('#detailPane ' + selector)];
+const text = node => node ? node.textContent.replace(/\\s+/g, ' ').trim() : '';
+const buttons = () => $$('button').map(text);
+const select = async id => { await until(() => STATE); SELECTED_ID = id; renderAll(); };
+const press = label => {
+  const button = $$('button').find(b => text(b).includes(label));
+  if (!button) throw new Error('no button ' + label + ' in ' + buttons().join(' | '));
+  button.click();
+};
+(async () => {
+  let out;
+  try { await until(() => STATE); out = await (async () => { %s })(); }
+  catch (error) { out = {error: String(error.stack || error)}; }
+  document.body.dataset.probe = JSON.stringify(out);
+})();
+</script>
+"""
+
+
+def _run_in_page(board: Board, script: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    browser = _browser()
+    if browser is None:
+        pytest.skip("Chrome or Chromium is required to drive the dashboard (set HUGIN_CHROME)")
+    # The server reads the module attribute per request, so the page it serves carries the script.
+    assert (STATIC_DIR / "mermaid.min.js").exists()
+    page = DASHBOARD_HTML.replace("<script>", _PAGE_HELPERS + "<script>", 1)
+    page = page.replace("</body>", _PAGE_SCRIPT.replace("%s", script) + "</body>", 1)
+    monkeypatch.setattr(hugin.server, "DASHBOARD_HTML", page)
+    proc = subprocess.run(
+        [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            f"--user-data-dir={board.tmp_path / 'profile'}",
+            "--window-size=1280,900",
+            f"--virtual-time-budget={SCRIPT_VIRTUAL_MILLISECONDS}",
+            "--dump-dom",
+            board.url + "/",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=BROWSER_TIMEOUT_SECONDS,
+    )
+    found = re.search(r'data-probe="([^"]*)"', proc.stdout)
+    assert found, proc.stdout[-2000:]
+    result: dict[str, Any] = json.loads(html.unescape(found.group(1)))
+    assert "error" not in result, result["error"]
+    return result
+
+
+@when("the state API is read")
+def read_state(board: Board) -> None:
+    with urlopen(board.url + "/api/state") as response:
+        board.state.update(json.load(response))
+
+
+@then("it lists every card type with its dashboard template")
+def state_lists_card_types(board: Board) -> None:
+    types = board.state["card_types"]
+    assert {name: spec["ui_template"] for name, spec in types.items()} == {
+        "SPIKE": "spike",
+        "ORCH": "orch",
+        "FEAT": "code",
+        "CHORE": "code",
+        "RCA": "rca",
+        "REVIEW": "review",
+        "VERIFIER": "review",
+    }
+    assert types["SPIKE"]["playbook"] == "prompts/research.md"
+    assert types["REVIEW"]["tools"] == ["read", "grep", "glob"]
+    templates = {c["id"]: c["ui_template"] for c in board.state["cards"]}
+    assert (templates["HUG-1"], templates["HUG-5"], templates["HUG-10"]) == ("spike", "orch", "code")
+    assert (templates["HUG-13"], templates["HUG-11"]) == ("rca", "review")
+
+
+_WALK_SCRIPT = """
+const seen = {};
+const facts = () => ({
+  text: text(document.getElementById('detailPane')),
+  buttons: buttons(),
+  mergeBanner: !!$('.merge-banner'),
+  diffStat: !!$('.diff-stat'),
+  graph: !!$('.dag-block'),
+  overflow: document.getElementById('detailPane').scrollWidth - document.getElementById('detailPane').clientWidth,
+});
+const graph = async () => { await until(() => $('.dag-block g.node')); return $$('.dag-block g.node').map(text); };
+
+await select('HUG-1');
+await until(() => $('.spike-report .md h2'));
+seen.spike = {...facts(), chips: $$('.toc-chip').map(text), headings: $$('.spike-report .md h2').map(text),
+  exits: $$('.detail-actions [data-exit]').map(b => b.dataset.exit), verdict: text($('.spike-verdict'))};
+$$('.toc-chip')[2].click();
+const chipTarget = $$('.spike-report .md h2')[2].getBoundingClientRect();
+seen.spike.chipScrolled = chipTarget.top >= 0 && chipTarget.top < window.innerHeight;
+
+await select('HUG-2');
+seen.nested = {nodes: await graph(), ...facts()};
+
+await select('HUG-5');
+seen.orch = {nodes: await graph(), ...facts(), preview: text($('.dag-preview'))};
+
+await select('HUG-10');
+await until(() => /High/.test(text($('.detail-head .verdict'))) && $$('.detail-head .verdict').length === 2 && /No actionable/.test(text($('.detail-head'))));
+const verdicts = $$('.detail-head .verdict');
+const merge = $$('.detail-actions button').find(b => text(b).includes('Merge & Done'));
+seen.code = {...facts(), verdicts: verdicts.map(text),
+  above: !!merge && verdicts.every(v => v.getBoundingClientRect().bottom <= merge.getBoundingClientRect().top)};
+
+await select('HUG-13');
+await until(() => $('.rca-root-cause .md'));
+seen.rca = {...facts(), rootCause: text($('.rca-root-cause')), evidence: text($('.rca-evidence'))};
+
+await select('HUG-14');
+seen.queuedRca = facts();
+
+await select('HUG-11');
+await until(() => $('.finding-group'));
+seen.review = {...facts(), verdict: text($('.detail-head .verdict')),
+  groups: $$('.finding-group').map(g => [g.dataset.severity, [...g.querySelectorAll('.finding-title')].map(text)]),
+  debate: text($('.debate'))};
+return seen;
+"""
+
+
+@when("each card is selected in a real browser", target_fixture="seen")
+def walk_cards(board: Board, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    return _run_in_page(board, _WALK_SCRIPT, monkeypatch)
+
+
+def _has(labels: list[str], wanted: str) -> bool:
+    return any(wanted in label for label in labels)
+
+
+@then("the spike card shows its verdict and inline report with section chips and three exits")
+def spike_template(seen: dict[str, Any]) -> None:
+    spike = seen["spike"]
+    assert "summary of HUG-1" in spike["verdict"] and "Option B" in spike["verdict"]
+    assert spike["headings"] == ["Verdict", "Primary Evidence", "Options Matrix", LONG_HEADING]
+    assert spike["chips"] == spike["headings"]
+    # No template, however long its headings or labels, widens the detail pane.
+    assert {name: card["overflow"] for name, card in seen.items()} == dict.fromkeys(seen, 0)
+    assert spike["chipScrolled"]
+    assert spike["exits"] == ["takeover", "accept", "spawn"]
+    assert not spike["graph"]
+    assert "Approve All Waiting" not in spike["text"]
+
+
+@then("the spike card hides merge and diff controls")
+def spike_hides_merge(seen: dict[str, Any]) -> None:
+    spike = seen["spike"]
+    assert not spike["diffStat"] and not spike["mergeBanner"]
+    assert not _has(spike["buttons"], "Merge") and "src/x.py |" not in spike["text"]
+
+
+@then("the spike card with subtasks shows the task graph and Approve All Waiting")
+def nested_spike(seen: dict[str, Any]) -> None:
+    nested = seen["nested"]
+    assert len(nested["nodes"]) == 3
+    assert _has(nested["buttons"], "Approve All Waiting (2)")
+    assert "Adopt option B" in nested["text"]
+
+
+@then("the orchestrator card shows the task graph with review badges")
+def orch_template(seen: dict[str, Any]) -> None:
+    orch = seen["orch"]
+    nodes = orch["nodes"]
+    assert len(nodes) == 4  # root and three subtasks; the review is a badge, not a node
+    badged = [n for n in nodes if "HUG-9" in n]
+    assert len(badged) == 1 and "HUG-6" in badged[0] and "review" in badged[0]
+    # Card titles are graph labels verbatim, never markup or mermaid syntax.
+    assert 'Add "parser" [v2] <b>' in badged[0]
+    assert _has(orch["buttons"], "Approve All Waiting (2)")
+    assert "HUG-7" in orch["preview"]  # the first waiting child is previewed by default
+
+
+@then("the implementation card shows the linked review verdicts above Merge & Done")
+def code_template(seen: dict[str, Any]) -> None:
+    code = seen["code"]
+    first, second = code["verdicts"]
+    assert "HUG-11" in first and "1 High" in first and "1 Low" in first
+    assert "HUG-12" in second and "No actionable findings" in second
+    assert code["above"]
+
+
+@then("the RCA card highlights root cause and evidence and offers a fix card")
+def rca_template(seen: dict[str, Any]) -> None:
+    rca = seen["rca"]
+    assert "The pool is never released." in rca["rootCause"]
+    assert "pool.py:42" in rca["evidence"] and "Requests time out" not in rca["evidence"]
+    assert _has(rca["buttons"], "Spawn Fix Card (BUG)")
+    assert not _has(rca["buttons"], "Merge & Done")
+
+
+@then("an RCA card never shows the merge banner")
+def rca_without_banner(seen: dict[str, Any]) -> None:
+    assert not seen["rca"]["mergeBanner"] and not seen["queuedRca"]["mergeBanner"]
+    assert "merging" in seen["queuedRca"]["text"]
+
+
+@then("the review card shows a verdict banner, findings grouped by severity and the 2nd model debate")
+def review_template(seen: dict[str, Any]) -> None:
+    review = seen["review"]
+    assert "1 High" in review["verdict"] and "1 Low" in review["verdict"]
+    # "High-Risk Evidence Certificate" is a section, not a finding.
+    assert review["groups"] == [["High", ["Race on retry"]], ["Low", ["Stale comment"]]]
+    assert "HUG-12" in review["debate"] and "No actionable findings" in review["debate"]
+    assert _has(review["buttons"], "2nd Model Debate") and not _has(review["buttons"], "Deep Review")
+
+
+_GRAPH_SCRIPT = """
+await select('HUG-5');
+const node = await until(() => $('.dag-block g.node[data-card-id="HUG-6"]'));
+node.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+await until(() => /HUG-6/.test(text($('.dag-preview'))));
+const picked = await until(() => $('.dag-block g.node.dag-picked'));
+const out = {preview: text($('.dag-preview')), picked: picked.dataset.cardId};
+press('Approve All Waiting (2)');
+await until(() => STATE.cards.every(c => c.parent_id !== 'HUG-5' || c.status !== 'awaiting_approval'));
+await until(() => $('.approve-all').disabled);
+press('Open card');
+await until(() => SELECTED_ID === 'HUG-6');
+return out;
+"""
+
+
+@when("a graph node is clicked and then Approve All Waiting", target_fixture="graph")
+def click_graph(board: Board, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    return _run_in_page(board, _GRAPH_SCRIPT, monkeypatch)
+
+
+@then("the clicked child is previewed")
+def child_previewed(graph: dict[str, Any]) -> None:
+    assert graph["picked"] == "HUG-6"
+    assert "summary of HUG-6" in graph["preview"]
+
+
+@then("every waiting child of that card is approved")
+def children_approved(board: Board) -> None:
+    statuses = {c.id: c.status for c in board.store.list_cards()}
+    assert statuses["HUG-7"] == CardStatus.RUNNING
+    assert statuses["HUG-8"] == CardStatus.BLOCKED  # approved, waiting for its dependency
+    # Waiting children of another card are untouched.
+    assert statuses["HUG-3"] == CardStatus.AWAITING_APPROVAL
+
+
+_SPAWN_SCRIPT = """
+await select('HUG-1');
+press('Spawn Next Card');
+const title = await until(() => document.getElementById('spawnTitle'));
+title.value = 'Implement option B';
+title.dispatchEvent(new Event('input'));
+document.getElementById('spawnPlaybook').value = 'prompts/orchestrate.md';
+document.getElementById('spawnPlaybook').dispatchEvent(new Event('change'));
+press('Create card');
+await until(() => SELECTED_ID !== 'HUG-1');
+await select('HUG-13');
+press('Spawn Fix Card (BUG)');
+await until(() => SELECTED_ID !== 'HUG-13');
+return {};
+"""
+
+
+@when("a next card is spawned from the spike and a fix card from the RCA")
+def spawn_cards(board: Board, monkeypatch: pytest.MonkeyPatch) -> None:
+    _run_in_page(board, _SPAWN_SCRIPT, monkeypatch)
+
+
+@then("both new cards wait for approval and depend on their source card")
+def spawned_cards(board: Board) -> None:
+    cards = {c.title: c for c in board.store.list_cards()}
+    follow_up = cards["Implement option B"]
+    assert (follow_up.depends_on_ids, follow_up.kind) == (["HUG-1"], "ORCH")
+    fix = cards["Fix: Why do requests time out"]
+    assert (fix.depends_on_ids, fix.kind) == (["HUG-13"], "BUG")
+    for card in (follow_up, fix):
+        assert card.status == CardStatus.AWAITING_APPROVAL
+        assert "HUG-1" in card.description
+
+
+_CONTRAST_SCRIPT = """
+applyTheme('%s');
+const channels = color => { const n = color.match(/[\\d.]+/g).map(Number); return [n[0], n[1], n[2], n[3] ?? 1]; };
+const blend = (top, under) => under.map((c, i) => i < 3 ? top[i] * top[3] + c * (1 - top[3]) : 1);
+const backdrop = node => {
+  const layers = [];
+  for (let p = node; p; p = p.parentElement) layers.push(channels(getComputedStyle(p).backgroundColor));
+  return layers.reverse().reduce((under, layer) => blend(layer, under), [255, 255, 255, 1]);
+};
+const luminance = rgb => {
+  const [r, g, b] = rgb.slice(0, 3).map(v => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const unreadable = new Set();
+let measured = 0;
+const measure = () => {
+  for (const node of document.querySelectorAll('button, .btn, .pill, .verdict, .verdict *')) {
+    if (!node.getClientRects().length || !node.textContent.trim()) continue;
+    measured++;
+    const under = backdrop(node);
+    const pair = [luminance(blend(channels(getComputedStyle(node).color), under)), luminance(under)].sort((a, b) => b - a);
+    const ratio = (pair[0] + 0.05) / (pair[1] + 0.05);
+    if (ratio < %s) unreadable.add(`${node.className || node.tagName} "${text(node).slice(0, 30)}" ${ratio.toFixed(2)}`);
+  }
+};
+for (const card of STATE.cards) {
+  await select(card.id);
+  await sleep(100);
+  measure();
+}
+for (const view of ['board', 'history']) {
+  setActiveView(view);
+  await sleep(100);
+  measure();
+}
+return {theme: document.documentElement.dataset.theme, measured, unreadable: [...unreadable]};
+"""
+
+
+@when(parsers.parse("every card is inspected in the {theme} theme"), target_fixture="contrast")
+def inspect_contrast(board: Board, theme: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    result = _run_in_page(board, _CONTRAST_SCRIPT % (theme, READABLE_CONTRAST), monkeypatch)
+    assert result["theme"] == theme
+    return result
+
+
+@then("no button or badge text falls below the readable contrast ratio")
+def readable(contrast: dict[str, Any]) -> None:
+    assert contrast["measured"] > 100
+    assert contrast["unreadable"] == []

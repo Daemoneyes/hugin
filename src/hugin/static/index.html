@@ -8,6 +8,8 @@
 <link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23312e81'/%3E%3Cstop offset='1' stop-color='%230f172a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M13.5 5L19.8 4.6 28.8 8 27 9.6 20.8 10.2 23.2 11.4 18.6 12.6 19.6 16.8 15.2 21.8 10 27.2 8.2 25.4 12 20.2 4 17.6 9.8 15.2 5.4 11.8 11.8 11 12.8 7.4Z' fill='%23f8fafc'/%3E%3Cpolygon points='15.4,7 19.4,7.5 18.2,9.2 15.8,8.6' fill='%231e1b4b'/%3E%3C/svg%3E" />
 <style>
   :root {
+    /* Native controls (selects in WebKit ignore `background`) must follow the theme, or their text vanishes. */
+    color-scheme:dark;
     --bg:#0b0e14;--surface:#121722;--surface-2:#171d29;--border:#293247;--fg:#e6eaf2;--muted:#929db3;
     --p0:#fb7185;--p0-bg:rgba(251,113,133,.12);--p1:#fb923c;--p1-bg:rgba(251,146,60,.12);
     --deep:#60a5fa;--deep-bg:rgba(96,165,250,.13);--ok:#4ade80;--ok-bg:rgba(74,222,128,.12);--accent:#818cf8;
@@ -15,7 +17,9 @@
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,"PingFang SC",sans-serif;
   }
   [data-theme="daylight"] {
-    --bg:#f4f6fa;--surface:#ffffff;--surface-2:#f0f3f9;--border:#dde3ee;--fg:#182032;--muted:#64748b;--accent:#4f46e5;
+    color-scheme:light;
+    --bg:#f4f6fa;--surface:#ffffff;--surface-2:#f0f3f9;--border:#dde3ee;--fg:#182032;--muted:#556275;--accent:#4f46e5;
+    --p0:#be123c;--p1:#c2410c;--deep:#1d4ed8;--ok:#15803d;
   }
   .brand-mark{width:28px;height:28px;display:block;filter:drop-shadow(0 4px 8px rgba(49,46,129,.24))}
   .live-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);font-size:11px;color:var(--muted)}
@@ -27,7 +31,7 @@
   .detail-head.active-card,.card-box.blocked-card{background-image:radial-gradient(circle at 5% 0%,rgba(129,140,248,.16),transparent 38%)}
   .detail-body{max-width:980px;width:100%;margin:0 auto}
   .kind-pill{font-weight:700}.kind-SPIKE{color:#c4b5fd}.kind-FEAT{color:#86efac}.kind-BUG{color:#fda4af}.kind-RCA{color:#fdba74}.kind-REVIEW{color:#93c5fd}.kind-CHORE{color:#cbd5e1}.kind-ORCH{color:#5eead4}.kind-VERIFIER{color:#fde047}
-  [data-theme="daylight"] .kind-SPIKE{color:#7e22ce}[data-theme="daylight"] .kind-FEAT{color:#15803d}[data-theme="daylight"] .kind-BUG{color:#be123c}[data-theme="daylight"] .kind-RCA{color:#c2410c}[data-theme="daylight"] .kind-REVIEW{color:#1d4ed8}[data-theme="daylight"] .kind-CHORE{color:#475569}[data-theme="daylight"] .kind-ORCH{color:#0f766e}[data-theme="daylight"] .kind-VERIFIER{color:#a16207}
+  [data-theme="daylight"] .kind-SPIKE{color:#7e22ce}[data-theme="daylight"] .kind-FEAT{color:#15803d}[data-theme="daylight"] .kind-BUG{color:#be123c}[data-theme="daylight"] .kind-RCA{color:#c2410c}[data-theme="daylight"] .kind-REVIEW{color:#1d4ed8}[data-theme="daylight"] .kind-CHORE{color:#475569}[data-theme="daylight"] .kind-ORCH{color:#0f766e}[data-theme="daylight"] .kind-VERIFIER{color:#854d0e}
   .drawer-bg{position:fixed;inset:0;background:rgba(2,6,23,.42);opacity:0;pointer-events:none;transition:opacity .18s;z-index:40}
   .drawer-bg.open{opacity:1;pointer-events:auto}
   .drawer{position:fixed;top:0;right:0;height:100%;width:68vw;max-width:1180px;background:var(--surface);border-left:1px solid var(--border);box-shadow:-18px 0 44px rgba(2,6,23,.28);transform:translateX(100%);transition:transform .22s ease;z-index:41;display:flex;flex-direction:column}
@@ -48,18 +52,29 @@
   .view-switcher button.active{background:var(--surface);color:var(--fg);box-shadow:0 1px 3px rgba(2,6,23,.18)}
   .btn{background:var(--surface-2);border:1px solid var(--border);padding:5px 10px;border-radius:6px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   .btn:hover{border-color:var(--accent)}
-  .btn-primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-  .btn-ok{background:var(--ok-bg);border-color:var(--ok);color:var(--ok);font-weight:600}
-  .btn-danger{background:var(--p0-bg);border-color:var(--p0);color:var(--p0);font-weight:600}
-  .btn-warn{background:var(--p1-bg);border-color:var(--p1);color:var(--p1);font-weight:600}
+  /* Semantic colors mark borders, stripes and dots only; text stays fg/muted so both themes stay readable. */
+  .btn-primary,.tone-accent{--tone:var(--accent)}.btn-ok,.pill-ok,.tone-ok{--tone:var(--ok)}
+  .btn-danger,.pill-p0,.tone-p0{--tone:var(--p0)}.btn-warn,.pill-p1,.tone-p1{--tone:var(--p1)}
+  .pill-p2,.pill-deep,.tone-p2{--tone:var(--deep)}.tone-none{--tone:var(--muted)}
+  .btn-primary,.btn-ok,.btn-danger,.btn-warn{border-color:var(--tone);box-shadow:inset 3px 0 0 var(--tone);font-weight:600}
+  .btn:disabled{cursor:default;color:var(--muted);border-style:dashed;box-shadow:none}
   .pill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent}
-  .pill-p0{background:var(--p0-bg);color:var(--p0);border-color:rgba(239,68,68,.35)}
-  .pill-p1{background:var(--p1-bg);color:var(--p1);border-color:rgba(245,158,11,.35)}
-  .pill-p2{background:var(--deep-bg);color:var(--deep);border-color:rgba(59,130,246,.35)}
-  .pill-p3{background:var(--surface-2);color:var(--muted);border-color:var(--border)}
-  .pill-deep{background:var(--deep-bg);color:var(--deep);border-color:rgba(59,130,246,.35)}
-  .pill-ok{background:var(--ok-bg);color:var(--ok);border-color:rgba(34,197,94,.35)}
-  .pill-muted{background:var(--surface-2);color:var(--muted);border-color:var(--border)}
+  .pill-p0,.pill-p1,.pill-p2,.pill-deep,.pill-ok{background:var(--surface-2);color:var(--fg);border-color:var(--tone)}
+  .pill-p0::before,.pill-p1::before,.pill-p2::before,.pill-deep::before,.pill-ok::before,.tone-dot{content:'';width:6px;height:6px;border-radius:50%;background:var(--tone);flex-shrink:0}
+  .pill-p3,.pill-muted{background:var(--surface-2);color:var(--muted);border-color:var(--border)}
+  .toned{border-left:4px solid var(--tone)}
+  .verdict{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 10px;background:var(--surface-2);border:1px solid var(--border);border-left:4px solid var(--tone);border-radius:7px}
+  .card-box>.verdict{margin-top:6px}
+  .verdict .btn{margin-left:auto}
+  .finding-group{margin-top:8px;padding-left:10px;border-left:3px solid var(--tone)}
+  .finding-group-head{display:flex;align-items:center;gap:6px;font-weight:700}
+  .finding-title{font-weight:600;margin-top:6px}
+  .toc-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .toc-chip{max-width:100%;white-space:normal;text-align:left}
+  .dag-block g.node[role=button]{cursor:pointer}
+  .dag-block g.node:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .dag-preview{background:var(--surface-2)}
+  .dag-preview .detail-meta>.btn{margin-left:auto}
   .inbox{background:var(--surface);border-bottom:1px solid var(--border);padding:10px 14px;flex-shrink:0}
   .inbox-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
   .inbox-title{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);display:flex;align-items:center;gap:8px}
@@ -212,7 +227,21 @@
 </aside>
 <div id="toast" class="toast"></div>
 <script>
-let STATE = null, SELECTED_ID = null, RESPAWN_OPEN_ID = null, BLOCK_OPEN_ID = null;
+let STATE = null, SELECTED_ID = null, RESPAWN_OPEN_ID = null, BLOCK_OPEN_ID = null, SPAWN_OPEN_ID = null;
+const SPAWN_DRAFT = {title: '', playbook: ''};
+// Task graph: previewed child per parent card, and cards with a batch approval or spawn in flight.
+const DAG_PICK = {};
+const IN_FLIGHT = new Set();
+const DAG_TITLE_CHARS = 40;
+// Stroke colors only: node fill and text come from the mermaid theme.
+const DAG_STROKES = {waiting: '#ea580c', active: '#2563eb', review: '#7c3aed', blocked: '#e11d48', done: '#16a34a'};
+const DAG_TONES = {awaiting_approval: 'waiting', running: 'active', needs_review: 'review', blocked: 'blocked', done: 'done', merging: 'active', resolving_conflict: 'blocked'};
+// Review severities, most severe first, with the tone of their stripe.
+const SEVERITY_TONES = {Critical: 'p0', High: 'p0', Medium: 'p1', Low: 'p2'};
+// Rendered diagrams by theme and source, so a re-render neither flickers nor shifts the scroll position.
+const MERMAID_SVG_CACHE = new Map();
+const MERMAID_CACHE_LIMIT = 32;
+let MERMAID_SEQUENCE = 0;
 const REPORT_UI = {};
 const BRIEF_OPEN = new Set();
 const INBOX_DRAFTS = {};
@@ -234,11 +263,35 @@ function renderMermaidIn(root){
   }
   const theme=document.documentElement.dataset.theme==='daylight'?'default':'dark';
   if(MERMAID_INITIALIZED_THEME!==theme){window.mermaid.initialize({startOnLoad: false, securityLevel: 'strict', theme});MERMAID_INITIALIZED_THEME=theme}
-  nodes.forEach((node,index)=>{
-    const src=node.dataset.mermaidSrc||'';
+  nodes.forEach(node=>{
+    const src=node.dataset.mermaidSrc||'',key=`${theme}\n${src}`;
+    const show=svg=>{node.innerHTML=svg;if(node.dataset.dag)bindGraph(node)};
+    if(MERMAID_SVG_CACHE.has(key)){show(MERMAID_SVG_CACHE.get(key));return}
     node.innerHTML='';
-    const id=`hugin-mermaid-${Date.now()}-${index}`;
-    Promise.resolve(window.mermaid.render(id,src)).then(result=>{node.innerHTML=result?.svg||''}).catch(()=>{node.innerHTML=`<pre class="mermaid-error"><code>${esc(src)}</code></pre>`});
+    Promise.resolve(window.mermaid.render(`hugin-mermaid-${++MERMAID_SEQUENCE}`,src)).then(result=>{
+      if(MERMAID_SVG_CACHE.size>=MERMAID_CACHE_LIMIT)MERMAID_SVG_CACHE.clear();
+      MERMAID_SVG_CACHE.set(key,result?.svg||'');
+      show(result?.svg||'');
+    }).catch(()=>{node.innerHTML=`<pre class="mermaid-error"><code>${esc(src)}</code></pre>`});
+  });
+}
+// Mermaid's strict security level disables click directives, so listeners are bound to the rendered nodes.
+function bindGraph(block){
+  const ids=block.dataset.nodes.split(' ');
+  block.querySelectorAll('g.node').forEach(g=>{
+    const found=/flowchart-N(\d+)-/.exec(g.id),id=found&&ids[found[1]];
+    if(!id)return;
+    const pick=()=>{DAG_PICK[block.dataset.dag]=id;renderDetail()};
+    g.dataset.cardId=id;g.setAttribute('role','button');g.setAttribute('tabindex','0');g.setAttribute('aria-label',`Preview ${id}`);
+    if(id===block.dataset.picked){
+      g.classList.add('dag-picked');
+      // Inline !important outranks the id-scoped classDef stroke that mermaid writes into the SVG.
+      const shape=g.querySelector('rect');
+      shape?.style.setProperty('stroke','var(--accent)','important');
+      shape?.style.setProperty('stroke-width','7px','important');
+    }
+    g.onclick=pick;
+    g.onkeydown=ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();pick()}};
   });
 }
 function sanitizeSvg(html){return String(html).replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/\s(?:on\w+)\s*=\s*(['"]).*?\1/gi,'').replace(/javascript:/gi,'')}
@@ -259,7 +312,40 @@ function toggleRawReport(id){const ui=reportUi(id);ui.raw=!ui.raw;renderDetail()
 function toggleBrief(id){BRIEF_OPEN.has(id)?BRIEF_OPEN.delete(id):BRIEF_OPEN.add(id);renderDetail()}
 function getDraft(c){if(!INBOX_DRAFTS[c.id])INBOX_DRAFTS[c.id]={preset:c.preset,inject_prompt:c.inject_prompt,isolation:c.isolation,comment:''};return INBOX_DRAFTS[c.id]}
 function updateDraft(id,f,v){const c=STATE.cards.find(x=>x.id===id);if(!c)return;getDraft(c)[f]=v;renderInbox()}
-async function approveCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/approve',{card_id:id,...getDraft(c)});delete INBOX_DRAFTS[id];SELECTED_ID=id}
+async function postApproval(id){const r=await api('/api/approve',{card_id:id,...getDraft(STATE.cards.find(x=>x.id===id))});if(r.ok)delete INBOX_DRAFTS[id];return r}
+async function approveCard(id){const r=await postApproval(id);if(!r.ok)showToast(r.message);SELECTED_ID=id}
+async function approveAllWaiting(parentId){
+  if(IN_FLIGHT.has(parentId))return;
+  IN_FLIGHT.add(parentId);
+  const failures=[];
+  try{
+    for(const child of subtasksOf(parentId).filter(x=>x.status==='awaiting_approval')){
+      const r=await postApproval(child.id);
+      if(!r.ok)failures.push(`${child.id}: ${r.message}`);
+    }
+  }finally{IN_FLIGHT.delete(parentId)}
+  await refreshState();
+  if(failures.length)showToast(failures.join(' · '));
+}
+function toggleSpawnForm(id){
+  SPAWN_OPEN_ID=SPAWN_OPEN_ID===id?null:id;
+  SPAWN_DRAFT.title=`Follow-up: ${STATE.cards.find(x=>x.id===id).title}`;
+  SPAWN_DRAFT.playbook=STATE.card_types.FEAT.playbook;
+  renderDetail();
+}
+// The new card waits for approval and depends on its source, which hands the source result to its worker.
+async function spawnFrom(sourceId,title,playbook){
+  if(IN_FLIGHT.has(sourceId))return;
+  const c=STATE.cards.find(x=>x.id===sourceId);
+  IN_FLIGHT.add(sourceId);
+  try{
+    const r=await api('/api/cards',{title,description:`Follow-up of ${c.id}: ${c.title}${c.last_output_path?`\n\nSource report: ${c.last_output_path}`:''}`,workspace_dir:c.workspace_dir,project_id:c.project_id,priority:c.priority,inject_prompt:playbook,depends_on_ids:[c.id]});
+    if(!r.ok){showToast(r.message);return}
+    SPAWN_OPEN_ID=null;SELECTED_ID=r.card.id;
+    await refreshState();
+  }finally{IN_FLIGHT.delete(sourceId)}
+}
+const spawnFixCard=id=>spawnFrom(id,`Fix: ${STATE.cards.find(x=>x.id===id).title}`,STATE.card_types.FEAT.playbook);
 async function rejectCard(id){const c=STATE.cards.find(x=>x.id===id);await api('/api/reject',{card_id:id,comment:getDraft(c).comment});delete INBOX_DRAFTS[id]}
 async function sendComment(id){const i=document.getElementById('commentInput');if(!i||!i.value.trim())return;const t=i.value.trim();i.value='';await api('/api/comment',{card_id:id,text:t})}
 async function doAction(kind,id,extra){const r=await api('/api/action',{kind,card_id:id,...(extra||{})});if(!r.ok)showToast(r.message)}
@@ -289,6 +375,10 @@ function renderInbox(){
 }
 const MERGE_PHASES={merging:['pill-deep','⇪ merging'],resolving_conflict:['pill-p1','⚔ resolving conflict']};
 const canMerge=c=>c.mergeable&&c.status==='needs_review';
+const hasMergeWork=c=>canMerge(c)||!!MERGE_PHASES[c.status];
+const subtasksOf=id=>STATE.cards.filter(ch=>ch.parent_id===id&&!ch.review_of);
+const reviewsOf=id=>STATE.cards.filter(r=>r.review_of===id);
+function selectCard(id){SELECTED_ID=id;renderAll()}
 const blockedWhy=c=>c.blocked_reason||((c.depends_on_ids&&c.depends_on_ids.length)?`Waiting for ${c.depends_on_ids.join(', ')} to be Done`:'');
 function statusPill(c){
   if(c.status==='done')return '<span class="pill pill-ok">done</span>';
@@ -343,9 +433,7 @@ function decisionsTable(c, res){
   }).join('');
   return `<div class="decisions-box"><div class="q-meta" style="font-weight:700">Decisions &amp; Tradeoffs (${list.length})</div>${cards}</div>`;
 }
-function resultCard(c){
-  const res=c.result;if(!res)return '';
-  const id=esc(c.id),ui=reportUi(c.id),open=ui.open&&!!c.last_output_path;
+function gatesRow(c,res){
   const failed=res.failed||(res.exit_code!==null&&res.exit_code!==0);
   const badge=res.exit_code===null?(failed?'failed':''):`exit ${res.exit_code}`;
   const ackBadge=(res.decision_ack_required||c.decision_ack_required)?'<span class="pill pill-p1">ack required</span>':'';
@@ -355,17 +443,120 @@ function resultCard(c){
     res.commit_sha?`<span>commit <code>${esc(res.commit_sha)}</code></span>`:'',
     res.test_cmd?`<span>test <code>${esc(res.test_cmd)}</code></span>`:''
   ].join('');
-  let body='',buttons='';
-  if(open){
-    const key=reportKey(c);
-    if(ui.key!==key&&ui.loading!==key)loadReport(c.id,key);
-    if(ui.report){
-      buttons=`<button class="btn" onclick="toggleRawReport('${id}')">${ui.raw?'Rendered view':'Raw text'}</button>`;
-      body=!ui.report.content?'<div class="q-meta">The report is empty.</div>':ui.raw?`<pre class="report-pre">${esc(ui.report.content)}</pre>`:`<div class="md">${ui.report.html}</div>`;
-    }else body=`<div class="q-meta">${ui.key===key?'The report could not be loaded.':'Loading report…'}</div>`;
-  }
+  return gates?`<div class="gates">${gates}</div>`:'';
+}
+const summaryLine=res=>`<div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>`;
+// Starts loading the card's report when it changed; returns its UI state, or null without a report.
+function ensureReport(c){
+  if(!c.last_output_path)return null;
+  const ui=reportUi(c.id),key=reportKey(c);
+  if(ui.key!==key&&ui.loading!==key)loadReport(c.id,key);
+  return ui;
+}
+function reportView(c,render){
+  const ui=ensureReport(c);
+  if(!ui.report)return {buttons:'',body:`<div class="q-meta">${ui.key===reportKey(c)?'The report could not be loaded.':'Loading report…'}</div>`};
+  const buttons=`<button class="btn" onclick="toggleRawReport('${esc(c.id)}')">${ui.raw?'Rendered view':'Raw text'}</button>`;
+  const body=!ui.report.content?'<div class="q-meta">The report is empty.</div>':ui.raw?`<pre class="report-pre">${esc(ui.report.content)}</pre>`:render(ui.report.html);
+  return {buttons,body};
+}
+function resultCard(c){
+  const res=c.result;if(!res)return '';
+  const id=esc(c.id),open=reportUi(c.id).open&&!!c.last_output_path;
+  let {body,buttons}=open?reportView(c,html=>`<div class="md">${html}</div>`):{body:'',buttons:''};
   if(c.last_output_path)buttons+=`<button class="btn" aria-expanded="${open}" title="${esc(c.last_output_path)}" onclick="toggleReport('${id}')">${open?'Hide full report ▾':'Show full report ▸'}</button>`;
-  return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div><div class="result-summary">${res.summary?esc(res.summary):'<span style="color:var(--muted)">No summary provided.</span>'}</div>${gates?`<div class="gates">${gates}</div>`:''}${decisionsTable(c,res)}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
+  return `<div class="card-box"><div class="result-head"><strong>Result / Review</strong><div class="detail-actions">${buttons}</div></div>${summaryLine(res)}${gatesRow(c,res)}${decisionsTable(c,res)}${res.diff_stat?`<pre class="diff-stat">${esc(res.diff_stat)}</pre>`:''}${body}</div>`;
+}
+function withSectionChips(html,prefix){
+  const chips=[];
+  const body=String(html).replace(/<h([1-3])>([\s\S]*?)<\/h\1>/g,(match,level,inner)=>{
+    const id=`${prefix}-h${chips.length}`;
+    // Heading content is renderer output, already escaped; only its inline tags are dropped.
+    chips.push(`<button class="btn toc-chip" onclick="document.getElementById('${id}')?.scrollIntoView({block:'start'})">${inner.replace(/<[^>]*>/g,'')}</button>`);
+    return `<h${level} id="${id}">${inner}</h${level}>`;
+  });
+  return `${chips.length?`<nav class="toc-chips" aria-label="Report sections">${chips.join('')}</nav>`:''}<div class="md">${body}</div>`;
+}
+function spikeVerdict(c){
+  const res=c.result;
+  const content=res?`${summaryLine(res)}${gatesRow(c,res)}${decisionsTable(c,res)}`:decisionsTable(c,null)||'<div class="q-meta">No verdict yet.</div>';
+  return `<div class="card-box spike-verdict toned tone-accent"><strong>Verdict &amp; Decisions</strong>${content}</div>`;
+}
+function spikeReport(c){
+  const {buttons,body}=c.last_output_path?reportView(c,html=>withSectionChips(html,`toc-${esc(c.id)}`)):{buttons:'',body:'<div class="q-meta">No report yet.</div>'};
+  return `<div class="card-box spike-report"><div class="result-head"><strong>Report</strong><div class="detail-actions">${buttons}</div></div>${body}</div>`;
+}
+const severityGroups=findings=>Object.keys(SEVERITY_TONES).map(s=>[s,findings.filter(f=>f.severity===s)]).filter(([,list])=>list.length);
+function reviewVerdict(r){
+  if(r.status==='blocked')return ['p0','Review blocked'];
+  if(r.status==='awaiting_approval')return ['none','Review not started'];
+  if(r.status==='running')return ['none','Review in progress'];
+  const ui=ensureReport(r);
+  if(!ui)return ['none','No review report'];
+  const review=ui.report?.review;
+  if(!review)return ['none',ui.key===reportKey(r)?'Review report could not be loaded':'Loading verdict…'];
+  const groups=severityGroups(review.findings);
+  if(groups.length)return [SEVERITY_TONES[groups[0][0]],groups.map(([s,list])=>`${list.length} ${s}`).join(' · ')];
+  if(review.clean)return ['ok','No actionable findings'];
+  return ['none','No structured findings — read the report'];
+}
+function verdictBanner(r,{link=true,stale=false}={}){
+  const [tone,text]=reviewVerdict(r);
+  const model=r.model_override?`<span class="q-meta">${esc(r.model_override.split('/').pop())}</span>`:'';
+  const staleNote=stale?'<span class="pill pill-p1">card changed after this review</span>':'';
+  return `<div class="verdict tone-${tone}" data-review="${esc(r.id)}"><i class="tone-dot"></i><strong>${esc(r.id)}</strong>${model}<span>${esc(text)}</span>${staleNote}${link?`<button class="btn" onclick="selectCard('${esc(r.id)}')">Open review ▸</button>`:''}</div>`;
+}
+const reviewBanners=c=>reviewsOf(c.id).map(r=>verdictBanner(r,{stale:c.status==='needs_review'&&c.status_changed_at>r.created_at})).join('');
+function findingsPanel(c){
+  const findings=ensureReport(c)?.report?.review?.findings;
+  if(!findings?.length)return '';
+  const groups=severityGroups(findings).map(([s,list])=>`<section class="finding-group tone-${SEVERITY_TONES[s]}" data-severity="${s}"><div class="finding-group-head"><i class="tone-dot"></i>${s} (${list.length})</div>${list.map(f=>`<div class="finding"><div class="finding-title">${esc(f.title)}</div><div class="md">${f.html}</div></div>`).join('')}</section>`).join('');
+  return `<div class="card-box findings"><strong>Findings by severity</strong>${groups}</div>`;
+}
+function debatePanel(c){
+  if(!c.review_of)return '';
+  const target=STATE.cards.find(x=>x.id===c.review_of);
+  const others=reviewsOf(c.review_of).filter(r=>r.id!==c.id);
+  const canDebate=target?.status==='needs_review'&&STATE.review_mode!=='off'&&(STATE.review_models||[]).length>1;
+  if(!others.length&&!canDebate)return '';
+  const button=canDebate?`<button class="btn" onclick="doAction('debate_review','${esc(c.review_of)}')">2nd Model Debate</button>`:'';
+  return `<div class="card-box debate"><div class="result-head"><strong>Second opinions on ${esc(c.review_of)}</strong>${button}</div>${others.map(r=>verdictBanner(r)).join('')}</div>`;
+}
+function rcaPanels(c){
+  const highlights=ensureReport(c)?.report?.rca;
+  return [['root_cause','rca-root-cause','Root Cause','p0'],['evidence','rca-evidence','Evidence','p2']].map(([key,cls,label,tone])=>{
+    const html=highlights?.[key];
+    const missing=!c.last_output_path?'No report yet.':!highlights?'Loading report…':`No "${label}" heading in the report.`;
+    return `<div class="card-box ${cls} toned tone-${tone}"><strong>${label}</strong>${html?`<div class="md">${html}</div>`:`<div class="q-meta">${missing}</div>`}</div>`;
+  }).join('');
+}
+// Labels are card data: mermaid entity codes keep quotes, brackets and markup literal.
+const graphText=s=>String(s??'').replace(/\s+/g,' ').replace(/[#"<>&`\\]/g,ch=>`#${ch.charCodeAt(0)};`);
+const clipTitle=s=>s.length>DAG_TITLE_CHARS?`${s.slice(0,DAG_TITLE_CHARS-1)}…`:s;
+function graphSource(root,subtasks){
+  const nodes=new Map(subtasks.map((ch,i)=>[ch.id,`N${i}`]));
+  const label=card=>[`${card.id} · ${card.status}`,clipTitle(card.title),...reviewsOf(card.id).map(r=>`🔍 review ${r.id} · ${r.status}`)].map(graphText).join('<br/>');
+  const lines=['flowchart TD',`R["${label(root)}"]`];
+  subtasks.forEach((ch,i)=>{
+    lines.push(`N${i}["${label(ch)}"]:::${DAG_TONES[ch.status]||'active'}`);
+    const deps=(ch.depends_on_ids||[]).filter(d=>nodes.has(d));
+    (deps.length?deps.map(d=>nodes.get(d)):['R']).forEach(from=>lines.push(`${from} --> N${i}`));
+  });
+  Object.entries(DAG_STROKES).forEach(([name,stroke])=>lines.push(`classDef ${name} stroke:${stroke},stroke-width:3px`));
+  return lines.join('\n');
+}
+function childPreview(ch){
+  const ack=ch.decision_ack_required?'<span class="pill pill-p1">ack required</span>':'';
+  const brief=ch.description?`<div class="brief md brief-clamped">${ch.description_html||`<p>${esc(ch.description)}</p>`}</div>`:'';
+  return `<div class="card-box dag-preview"><div class="detail-meta">${statusPill(ch)}${priorityBadge(ch.priority)}${kindPill(ch)}<span class="q-id">${esc(ch.id)}</span>${ack}<button class="btn" onclick="selectCard('${esc(ch.id)}')">Open card ▸</button></div><div class="detail-title">${esc(ch.title)}</div>${ch.result?.summary?`<div class="result-summary">${esc(ch.result.summary)}</div>`:''}${reviewBanners(ch)}${brief}</div>`;
+}
+function graphPanel(c){
+  const subtasks=subtasksOf(c.id);
+  if(!subtasks.length)return '';
+  const waiting=subtasks.filter(ch=>ch.status==='awaiting_approval');
+  const picked=subtasks.find(ch=>ch.id===DAG_PICK[c.id])||waiting[0]||subtasks[0];
+  const disabled=waiting.length&&!IN_FLIGHT.has(c.id)?'':'disabled';
+  return `<div class="card-box dag-panel"><div class="result-head"><strong>Task graph (${subtasks.length})</strong><button class="btn btn-ok approve-all" ${disabled} onclick="approveAllWaiting('${esc(c.id)}')">✓ Approve All Waiting (${waiting.length})</button></div><div class="mermaid-block dag-block" data-mermaid data-dag="${esc(c.id)}" data-nodes="${esc(subtasks.map(ch=>ch.id).join(' '))}" data-picked="${esc(picked.id)}">${esc(graphSource(c,subtasks))}</div>${childPreview(picked)}</div>`;
 }
 function kindPill(c){const k=esc(c.kind||'CHORE');return `<span class="pill kind-pill kind-${k}">${k}</span>`}
 let ACTIVE_VIEW='focus';
@@ -373,7 +564,7 @@ let ARCHIVE_FILTER={kind:'',project:'',q:''};
 let ARCHIVE_ROWS=[];
 function boardStatus(c){if(c.status==='done')return 'done';if(c.status==='blocked')return 'blocked';if(c.status==='needs_review')return 'review';if(c.status==='awaiting_approval')return 'approval';return 'running'}
 function compactBoardTime(c){const n=Number(c.updated_at||0);if(!n)return '';const d=new Date(n<100000000000?n*1000:n);const pad=v=>String(v).padStart(2,'0');return `${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`}
-function compactTime(c){const n=Number(c.updated_at||0);if(!n)return '';const d=new Date(n<100000000000?n*1000:n);const pad=v=>String(v).padStart(2,'0');const short=`${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;return `<span class="q-id" title="${esc(d.toISOString())} · updated ${Math.max(0,Math.floor((Date.now()-d.getTime())/1000))}s ago">${short}</span>`}
+function compactTime(c){const n=Number(c.updated_at||0);if(!n)return '';const d=new Date(n<100000000000?n*1000:n);const pad=v=>String(v).padStart(2,'0');const short=`${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;return `<span class="q-id" title="updated ${esc(d.toISOString())}">${short}</span>`}
 function boardCard(c){const k=esc(c.kind||'CHORE');return `<article class="k-card kind-${k}" data-card-id="${esc(c.id)}" onclick="selectFromBoard('${esc(c.id)}')"><div class="k-top"><span class="q-id">${esc(c.id)}</span>${priorityBadge(c.priority)}${kindPill(c)}</div><div class="k-title">${esc(c.title)}</div><div class="k-meta"><span class="k-time">${compactBoardTime(c)}</span>${statusPill(c)}</div></article>`}
 function renderBoard(){const el=document.getElementById('boardView');const cols=[['approval','Awaiting Approval'],['running','Running'],['review','Needs Review'],['blocked','Blocked'],['done','Done']];const done=STATE.cards.filter(c=>boardStatus(c)==='done').length;const pct=STATE.cards.length?Math.round(done/STATE.cards.length*100):0;el.innerHTML=`<div class="board-view"><div class="board-progress"><i style="width:${pct}%"></i></div>`+cols.map(([key,label])=>{const cards=STATE.cards.filter(c=>boardStatus(c)===key);return `<section class="k-col" data-column="${key}"><div class="k-col-head"><span>${label}</span><span class="k-count">${cards.length}</span></div>${cards.map(boardCard).join('')||'<div class="q-meta">No cards</div>'}</section>`}).join('')+'</div>'}
 function selectFromBoard(id){SELECTED_ID=id;setActiveView('focus')}
@@ -383,6 +574,41 @@ function renderHistory(){const el=document.getElementById('historyView');const p
 function openArchiveCard(id){SELECTED_ID=id;setActiveView('focus');openDrawer(id)}
 function setActiveView(view){if(!['focus','board','history'].includes(view))view='focus';ACTIVE_VIEW=view;try{localStorage.setItem('hugin-view',view)}catch{}try{if(typeof location!=="undefined")location.hash=view}catch{}document.querySelectorAll('.view-switcher button').forEach(b=>{if(b.classList&&b.classList.toggle)b.classList.toggle('active',b.dataset.view===view)});['focus','board','history'].forEach(name=>{const el=document.getElementById(name+'View');if(el){if(el.classList&&el.classList.toggle)el.classList.toggle('hidden',view!==name);else el.style.display=view===name?'':'none'}});if(view==='board')renderBoard();if(view==='history'){renderHistory();fetchArchive()}}
 function lifecycle(c){const steps=['queued','running','review','done'];let i=c.status==='done'?3:c.status==='needs_review'||c.status==='merging'||c.status==='resolving_conflict'?2:c.status==='running'?1:0;return `<span class="q-meta">${steps.map((s,n)=>`<span class="pill ${n<=i?'pill-deep':'pill-muted'}">${n<i?'✓ ':''}${esc(s)}</span>`).join(' › ')}</span>`}
+const toggleBlockForm=id=>{BLOCK_OPEN_ID=BLOCK_OPEN_ID===id?null:id;renderDetail()};
+const toggleRespawnForm=id=>{RESPAWN_OPEN_ID=RESPAWN_OPEN_ID===id?null:id;renderDetail()};
+function reviewButtons(c){
+  if(c.status!=='needs_review'||STATE.review_mode==='off')return '';
+  const button=(kind,label)=>`<button class="btn" style="padding:2px 7px;font-size:11px" onclick="event.stopPropagation();doAction('${kind}','${esc(c.id)}')">${label}</button>`;
+  return button('deep_review','Deep Review')+((STATE.review_models||[]).length>1?button('debate_review','2nd Model Debate'):'');
+}
+const blockButton=c=>`<button class="btn btn-warn" onclick="toggleBlockForm('${esc(c.id)}')">⏸ Block</button>`;
+const takeoverButton=(c,attrs='class="btn"')=>`<button ${attrs} onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button>`;
+const respawnButton=c=>`<button class="btn" onclick="toggleRespawnForm('${esc(c.id)}')">Respawn</button>`;
+const lifecycleButtons=c=>`${blockButton(c)}${takeoverButton(c)}${respawnButton(c)}${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
+const standardActions=(c,extra='')=>c.status==='done'?doneButtons(c)+extra:doneButtons(c)+extra+reviewButtons(c)+lifecycleButtons(c);
+function spikeActions(c){
+  const id=esc(c.id),ack=!!c.decision_ack_required;
+  const spawn=`<button class="btn" data-exit="spawn" onclick="toggleSpawnForm('${id}')">➕ Spawn Next Card</button>`;
+  if(c.status==='done')return doneButtons(c)+spawn;
+  // A spike that holds an unmerged checkout keeps the merge controls, so accepting cannot strand it.
+  const accept=hasMergeWork(c)?doneButtons(c):`<button class="btn btn-ok" data-exit="accept" onclick="doAction('accept_done','${id}')">${ack?'✓ Ack, Accept &amp; Done':'✓ Accept &amp; Done'}</button>`;
+  return takeoverButton(c,'class="btn btn-primary" data-exit="takeover"')+accept+spawn+reviewButtons(c)+blockButton(c)+respawnButton(c);
+}
+// One entry per CardTypeSpec.ui_template. `shared` holds the blocks every template places itself.
+const DETAIL_TEMPLATES={
+  spike:(c,shared)=>({actions:spikeActions(c),panels:graphPanel(c)+shared.unblock+spikeVerdict(c)+spikeReport(c)+shared.subCards}),
+  orch:(c,shared)=>({actions:standardActions(c),panels:mergeBanner(c)+shared.unblock+graphPanel(c)+shared.subCards+resultCard(c)}),
+  code:(c,shared)=>({banner:reviewBanners(c),actions:standardActions(c),panels:mergeBanner(c)+shared.unblock+shared.subCards+resultCard(c)}),
+  rca:(c,shared)=>{
+    const fix=`<button class="btn btn-warn" ${IN_FLIGHT.has(c.id)?'disabled':''} onclick="spawnFixCard('${esc(c.id)}')">➕ Spawn Fix Card (BUG)</button>`;
+    return {actions:standardActions(c,fix),panels:shared.unblock+rcaPanels(c)+shared.subCards+resultCard(c)};
+  },
+  review:(c,shared)=>{
+    // A linked review is answered by a debate on the reviewed card, never by reviewing the review.
+    const actions=c.review_of&&c.status!=='done'?doneButtons(c)+lifecycleButtons(c):standardActions(c);
+    return {banner:verdictBanner(c,{link:false}),actions,panels:shared.unblock+findingsPanel(c)+debatePanel(c)+shared.subCards+resultCard(c)};
+  }
+};
 function renderDetail(){
   const el=document.getElementById('detailPane');
   const prevActive=document.activeElement;
@@ -398,9 +624,7 @@ function renderDetail(){
   const briefOpen=BRIEF_OPEN.has(c.id);
   const briefClass=c.description_long&&!briefOpen?'brief md brief-clamped':'brief md';
   const brief=c.description?`<div class="${briefClass}">${c.description_html||`<p>${esc(c.description)}</p>`}</div>${c.description_long?`<button class="brief-toggle" aria-expanded="${briefOpen}" onclick="toggleBrief('${esc(c.id)}')">${briefOpen?'Collapse brief ▴':'Show full brief ▾'}</button>`:''}`:'';
-  const deepReview=c.status==='needs_review'&&STATE.review_mode!=='off'?`<button class="btn" style="padding:2px 7px;font-size:11px" onclick="event.stopPropagation();doAction('deep_review','${esc(c.id)}')">Deep Review</button>`:'';
-  const debateReview=deepReview&&(STATE.review_models||[]).length>1?`<button class="btn" style="padding:2px 7px;font-size:11px" onclick="event.stopPropagation();doAction('debate_review','${esc(c.id)}')">2nd Model Debate</button>`:'';
-  const actionRow=c.status==='done'?doneButtons(c):`${doneButtons(c)}${deepReview}${debateReview}<button class="btn btn-warn" onclick="BLOCK_OPEN_ID=(BLOCK_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">⏸ Block</button><button class="btn" onclick="doAction('takeover','${esc(c.id)}')">Take Over (Tern)</button><button class="btn" onclick="RESPAWN_OPEN_ID=(RESPAWN_OPEN_ID==='${esc(c.id)}'?null:'${esc(c.id)}');renderDetail()">Respawn</button>${c.last_output_path?`<button class="btn" onclick="openDrawer('${esc(c.id)}')">Open document ▸</button>`:''}`;
+  const spawnForm=SPAWN_OPEN_ID===c.id?`<div class="inbox-card" style="border-left-color:var(--accent)"><div class="inbox-controls"><input id="spawnTitle" class="comment-in" aria-label="New card title" oninput="SPAWN_DRAFT.title=this.value" /><label class="sel-wrap">Playbook <select id="spawnPlaybook" onchange="SPAWN_DRAFT.playbook=this.value">${STATE.prompts.map(([v,l])=>`<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select></label><button class="btn btn-primary" onclick="spawnFrom('${esc(c.id)}',SPAWN_DRAFT.title,SPAWN_DRAFT.playbook)">Create card</button></div></div>`:'';
   const blockedClass=c.status==='blocked'?'blocked-card':'';
   const parentChip=c.parent_id?`<button class="pill pill-muted" title="Select parent card" onclick="SELECTED_ID='${esc(c.parent_id)}';renderAll()">Parent: ${esc(c.parent_id)}</button>`:'';
   const reviewChip=c.review_of&&c.review_of!==c.parent_id?`<button class="pill pill-muted" title="Select reviewed card" onclick="SELECTED_ID='${esc(c.review_of)}';renderAll()">Review of: ${esc(c.review_of)}</button>`:'';
@@ -411,9 +635,19 @@ function renderDetail(){
   const children=STATE.cards.filter(ch=>ch.parent_id===c.id||ch.review_of===c.id);
   const onlyReviews=children.every(ch=>ch.parent_id!==c.id);
   const subCards=children.length?`<div class="card-box"><div class="q-group-title"><span>${onlyReviews?`Reviews (${children.length})`:`Sub-cards (${children.length})`}</span></div>${children.map(ch=>{const meta=[ch.isolation,ch.model_override?ch.model_override.split('/').pop():'',ch.origin==='agent_derived'?'agent_derived':'',ch.decision_ack_required?'ack req':''].filter(Boolean).join(' · ');return `<div class="q-item q-subcard ${SELECTED_ID===ch.id?'selected':''}" style="margin:4px 0" onclick="SELECTED_ID='${esc(ch.id)}';renderAll()"><div class="q-item-top"><div style="display:flex;align-items:center;gap:5px">${statusPill(ch)}<span class="q-id">${esc(ch.id)}</span></div><span class="q-meta">${esc(meta)}</span></div><div class="q-title">${esc(ch.title)}</div></div>`;}).join('')}</div>`:'';
-  const markup=`<div class="detail-head active-card ${blockedClass}"><div class="detail-meta">${priorityBadge(c.priority)}${kindPill(c)}<span class="q-id">${esc(c.id)}</span>${parentChip}${reviewChip}${originChip}${modelChip}${depChips}${compactTime(c)}${lifecycle(c)}</div><div class="detail-title">${esc(c.title)}</div><div class="detail-body">${brief}</div><div class="detail-actions">${actionRow}</div>${blockForm}${respawnForm}</div>${mergeBanner(c)}${unblockBox}${subCards}${resultCard(c)}<div class="detail-body"><div class="timeline"><div class="q-group-title"><span>Activity</span></div>${tl}</div>${replyBar}</div>`;
+  const template=DETAIL_TEMPLATES[c.ui_template]?c.ui_template:'code';
+  const view=DETAIL_TEMPLATES[template](c,{unblock:unblockBox,subCards});
+  // Spike and RCA cards have no merge banner, so a card in the Merge Queue says so in its metadata.
+  const mergePill=(template==='spike'||template==='rca')&&MERGE_PHASES[c.status]?statusPill(c):'';
+  const markup=`<div class="detail-head active-card ${blockedClass}" data-template="${template}"><div class="detail-meta">${priorityBadge(c.priority)}${kindPill(c)}<span class="q-id">${esc(c.id)}</span>${mergePill}${parentChip}${reviewChip}${originChip}${modelChip}${depChips}${compactTime(c)}${lifecycle(c)}</div><div class="detail-title">${esc(c.title)}</div><div class="detail-body">${brief}</div>${view.banner||''}<div class="detail-actions">${view.actions}</div>${blockForm}${respawnForm}${spawnForm}</div>${view.panels}<div class="detail-body"><div class="timeline"><div class="q-group-title"><span>Activity</span></div>${tl}</div>${replyBar}</div>`;
   if(el.lastMarkup===markup)return;
   el.lastMarkup=markup;el.innerHTML=markup;
+  // Form values are set after rendering, so typing does not change the markup and re-render the pane.
+  if(SPAWN_OPEN_ID===c.id){
+    const title=document.getElementById('spawnTitle'),playbook=document.getElementById('spawnPlaybook');
+    if(title)title.value=SPAWN_DRAFT.title;
+    if(playbook)playbook.value=SPAWN_DRAFT.playbook;
+  }
   if(savedInput){const nextEl=document.getElementById(savedInput.id);if(nextEl){nextEl.value=savedInput.value;nextEl.focus({preventScroll:true});if(savedInput.start!==null&&savedInput.end!==null){try{nextEl.setSelectionRange(savedInput.start,savedInput.end)}catch{}}}}
   renderMermaidIn(el);
 }

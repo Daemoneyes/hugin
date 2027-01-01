@@ -95,13 +95,27 @@ A Review card records the audited card in `review_of` and sits under the root of
 - **Complex or risky changes** (Fast Path: `deep` preset, `decision_ack_required`, or diff >= thresholds; grey zone: `[decision]` model; or Dashboard **Deep Review** button) spawn an independent read-only Review child card (`--no-tools --tools=read,grep,glob`).
 - The pluggable `[decision]` model also classifies grey-zone worker failures (`retry_same | escalate_preset | block_human`) and merge conflicts (`escalate_preset | ask_human`), always behind deterministic Fast Path red-lines and failing closed on error or low confidence.
 
+## Card detail views
+
+The card type's `ui_template` selects the Dashboard detail view:
+
+| Template | Card types | View |
+|---|---|---|
+| `spike` | SPIKE | Verdict and decisions, the full report inline with section chips, and **Take Over** / **Accept & Done** / **Spawn Next Card**; merge and diff controls appear only when there is an unmerged checkout |
+| `orch` | ORCH | Task graph of the subtasks with their reviews, a preview of the clicked node, and **Approve All Waiting** (a SPIKE with subtasks gets the same graph) |
+| `code` | FEAT, CHORE (and BUG) | Linked review verdicts above **Merge & Done** |
+| `rca` | RCA | Root cause and evidence sections of the report, and **Spawn Fix Card (BUG)** |
+| `review` | REVIEW, VERIFIER | Verdict banner, findings grouped by severity, and **2nd Model Debate** |
+
+Spawned cards wait in the Decision Inbox and depend on their source card, so their worker receives its result and they start only after it is Done. Verdicts and highlights are read from the report headings that the review and RCA playbooks ask for (`### [High] Title`, `## Root Cause`, `## Evidence`).
+
 ## Merge Queue
 
 A `mergeable` card offers **Merge & Done** once in `needs_review`. Merges run serially per folder via `ovnfs apply --atomic`, enforcing the **Reviewed-SHA lock** (`reviewed_head_drift`). On conflict, Hugin pulls the main folder's changes into the card's checkout (`resolving_conflict`), lets the worker resolve them (escalating preset on attempt 2 with a compact Handoff Brief), and escalates to a plain-English A/B decision if unresolved.
 
 ## Card types and limits
 
-Each playbook has a card type in `config/defaults/card_types.toml` (override in `~/.config/hugin/`) that sets the default preset and isolation, the worker's tool allow-list, whether passing evidence waits in `needs_review`, and auto-review eligibility.
+Each playbook has a card type in `config/defaults/card_types.toml` (override in `~/.config/hugin/`) that sets the default preset and isolation, the worker's tool allow-list, whether passing evidence waits in `needs_review`, auto-review eligibility, and the Dashboard detail view.
 
 `hugin.toml` caps fan-out (`max_children_per_parent = 8` per worker card) and concurrency (`max_concurrent_workers = 4`). Running cards over the concurrency cap stay queued until a slot frees.
 

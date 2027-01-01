@@ -57,6 +57,25 @@ _SVG_FRAGMENT = re.compile(r"#([\w.:-]+)")
 # Hex digits of the source hash that scope the ids of one drawing.
 SVG_ID_HASH_LENGTH = 8
 
+# Review severities, most severe first.
+SEVERITIES = ("Critical", "High", "Medium", "Low")
+_SEVERITY = "|".join(SEVERITIES)
+# "[High] title", "(High) title", "High: title" or "High — title"; never prose such as "High-Risk ...".
+_SEVERITY_TITLE = re.compile(
+    rf"^(?:\d+[.)]\s*)?(?:\*\*)?(?:\[({_SEVERITY})\]|\(({_SEVERITY})\)|({_SEVERITY})(?=\*{{0,2}}\s*(?:[:：|·—–]|-\s|$)))"
+    r"[\s*:：|·—–-]*",
+    re.IGNORECASE,
+)
+_SEVERITY_ITEM = re.compile(rf"^(?:[-*+]|\d+[.)])\s+(?=(?:\*\*)?\[(?:{_SEVERITY})\])", re.IGNORECASE)
+_SEVERITY_FIELD = re.compile(
+    rf"^\s*(?:[-*+]\s+)?\**severity\**\s*[:：][\s*`]*({_SEVERITY})\b", re.IGNORECASE
+)
+_NO_FINDINGS = re.compile(r"no actionable findings", re.IGNORECASE)
+_RCA_HEADINGS = {
+    "root_cause": re.compile(r"root[\s-]*cause|根因", re.IGNORECASE),
+    "evidence": re.compile(r"\bevidence\b|证据", re.IGNORECASE),
+}
+
 _OVNFS_FILE = re.compile(r"^[A-Z]\t(.+)\t\+(\d+) -(\d+)$")
 _OVNFS_TOTAL = re.compile(r"^(\d+) paths? changed, \+(\d+) -(\d+)$")
 _GIT_FILE = re.compile(r"^\s*(.+?)\s+\|\s+(?:(Bin\b.*)|(\d+)(?:\s+(\+*)(-*))?)$")
@@ -315,6 +334,73 @@ def _blocks(lines: list[str], depth: int = 0) -> str:
 def render_markdown(source: str) -> str:
     """Render the Markdown subset used by worker reports into HTML that is safe to inject."""
     return _blocks(html.escape(source.replace("\x00", ""), quote=True).splitlines())
+
+
+def _outline(lines: list[str]) -> list[tuple[int, int, str]]:
+    """(line index, level, title) of every heading outside code fences.
+
+    A top-level `[Severity]` list item counts as a heading below all `#` levels.
+    """
+    found: list[tuple[int, int, str]] = []
+    at = 0
+    while at < len(lines):
+        line = lines[at]
+        if fence := _FENCE.match(line):
+            at = _fence_end(lines, at, fence[2])
+        elif heading := _HEADING.match(line):
+            found.append((at, len(heading[1]), _HEADING_CLOSER.sub("", heading[2]).strip()))
+        elif item := _SEVERITY_ITEM.match(line):
+            found.append((at, 7, line[item.end() :].strip()))
+        at += 1
+    return found
+
+
+def _section_end(outline: list[tuple[int, int, str]], index: int, total: int) -> int:
+    level = outline[index][1]
+    return next((at for at, other, _ in outline[index + 1 :] if other <= level), total)
+
+
+def review_findings(source: str) -> dict[str, Any]:
+    """Findings of a review report; `clean` means the reviewer stated there are none."""
+    lines = source.splitlines()
+    outline = _outline(lines)
+    findings: list[dict[str, str]] = []
+    for index, (at, _level, title) in enumerate(outline):
+        end = _section_end(outline, index, len(lines))
+        if match := _SEVERITY_TITLE.match(title):
+            severity = next(group for group in match.groups() if group)
+            title = title[match.end() :]
+        else:
+            # A `Severity:` field belongs to the nearest heading above it.
+            own_end = outline[index + 1][0] if index + 1 < len(outline) else len(lines)
+            field = next((m for line in lines[at + 1 : own_end] if (m := _SEVERITY_FIELD.match(line))), None)
+            if field is None:
+                continue
+            severity = field[1]
+        findings.append(
+            {
+                "severity": severity.capitalize(),
+                "title": title.replace("**", "").replace("`", "").strip(),
+                "html": render_markdown("\n".join(lines[at + 1 : end])),
+            }
+        )
+    return {"findings": findings, "clean": not findings and bool(_NO_FINDINGS.search(source))}
+
+
+def rca_highlights(source: str) -> dict[str, str]:
+    """Rendered root-cause and evidence sections of an RCA report, for the headings it has."""
+    lines = source.splitlines()
+    outline = _outline(lines)
+    found: dict[str, str] = {}
+    for key, pattern in _RCA_HEADINGS.items():
+        matches = [i for i, (_, _, title) in enumerate(outline) if pattern.search(title)]
+        if not matches:
+            continue
+        # A level-1 heading is the document title, which may name the root cause itself.
+        index = next((i for i in matches if outline[i][1] > 1), matches[0])
+        body = lines[outline[index][0] + 1 : _section_end(outline, index, len(lines))]
+        found[key] = render_markdown("\n".join(body))
+    return found
 
 
 def summary_line(text: str) -> str:

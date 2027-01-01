@@ -25,6 +25,8 @@ Check whether the diff is the smallest coherent change that satisfies the requir
 
 ## Actionable Finding Admission
 
+Start each finding with its own heading `### [Severity] Short title` (the Dashboard groups findings by it).
+
 A finding is actionable only when it satisfies all of the following:
 
 - **Location:** precise `file:line` for the code in the diff that introduces or enables the defect.
