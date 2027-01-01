@@ -18,7 +18,7 @@ from hugin.adapters import OmpAdapter
 from hugin.bench import run_smoke_suite
 from hugin.config import default_config_dir, init_user_config
 from hugin.mcp_server import serve_mcp_stdio
-from hugin.models import CARD_ID_ENV
+from hugin.models import CARD_ID_ENV, TAKEOVER_ENV
 from hugin.runner import WorkerRunner
 from hugin.server import HuginHTTPServer
 from hugin.service import install_service, service_action
@@ -252,7 +252,10 @@ def _install_omp_integration(db_path: Path) -> dict[str, Any]:
         "command": sys.executable,
         "args": ["-m", "hugin.cli", "mcp", "--db", str(db_path)],
         # Declaring it gives each card's session its own server process with the right identity.
-        "env": {CARD_ID_ENV: f"${{{CARD_ID_ENV}:-}}"},
+        "env": {
+            CARD_ID_ENV: f"${{{CARD_ID_ENV}:-}}",
+            TAKEOVER_ENV: f"${{{TAKEOVER_ENV}:-}}",
+        },
     }
     mcp_path.write_text(json.dumps(mcp_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 

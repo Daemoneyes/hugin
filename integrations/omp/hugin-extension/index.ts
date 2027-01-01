@@ -136,38 +136,40 @@ export function detectAttentionTransitions(
 }
 
 export function extractCreatedCardIds(value: unknown): string[] {
-  const ids = new Set<string>();
-  const cardIdPattern = /\b[A-Z][A-Z0-9]*-\d+\b/g;
+  const findCardId = (payload: unknown): string | null => {
+    if (!payload || typeof payload !== "object") return null;
+    const record = payload as Record<string, unknown>;
+    const card = record.card;
+    if (!card || typeof card !== "object") return null;
+    const id = (card as Record<string, unknown>).id;
+    return typeof id === "string" && id ? id : null;
+  };
 
   const visit = (item: unknown): void => {
     if (typeof item === "string") {
-      let parsed: unknown = item;
       try {
-        parsed = JSON.parse(item);
+        const payload = JSON.parse(item);
+        const id = findCardId(payload);
+        if (id) ids.add(id);
       } catch {}
-      if (parsed !== item) {
-        visit(parsed);
-      } else {
-        for (const match of item.matchAll(cardIdPattern)) ids.add(match[0]);
-      }
       return;
     }
     if (Array.isArray(item)) {
       for (const child of item) visit(child);
       return;
     }
+    const id = findCardId(item);
+    if (id) {
+      ids.add(id);
+      return;
+    }
     if (item && typeof item === "object") {
       const record = item as Record<string, unknown>;
-      for (const key of ["id", "card_id", "cardId"]) {
-        const candidate = record[key];
-        if (typeof candidate === "string") {
-          for (const match of candidate.matchAll(cardIdPattern)) ids.add(match[0]);
-        }
-      }
-      for (const child of Object.values(record)) visit(child);
+      if (typeof record.text === "string") visit(record.text);
     }
   };
 
+  const ids = new Set<string>();
   visit(value);
   return [...ids];
 }
@@ -445,6 +447,7 @@ export default function registerHuginExtension(pi: ExtensionApi): void {
     if (watchMode === "off") {
       if (autoWatchBlocked) return;
       void fetchState().then((state) => {
+        if (autoWatchBlocked) return;
         if (!state) return;
         for (const cardId of cardIds) watchedCards.add(cardId);
         previousState = state;

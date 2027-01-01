@@ -325,7 +325,7 @@ def test_done_via_mcp_evidence_closes_session_backend(tmp_path: Path) -> None:
     class _TrackingBackend(SessionBackend):
         name = "tracking"
 
-        def can_start(self) -> bool:
+        def can_start(self, card: Card) -> bool:
             return True
 
         def start(

@@ -47,7 +47,7 @@ def test_dashboard_live_refresh_priority_badges_and_no_new_task_ui() -> None:
 def test_focus_renders_subcards_and_parent_link() -> None:
     from hugin.server import DASHBOARD_HTML
 
-    assert "STATE.cards.filter(ch=>ch.parent_id===c.id)" in DASHBOARD_HTML
+    assert "STATE.cards.filter(ch=>ch.parent_id===c.id&&!bubbledIds.has(ch.id))" in DASHBOARD_HTML
     assert "SELECTED_ID='${esc(ch.id)}';renderAll()" in DASHBOARD_HTML
     assert "Parent: ${esc(c.parent_id)}" in DASHBOARD_HTML
     assert "Sub-cards (${children.length})" in DASHBOARD_HTML
@@ -60,6 +60,10 @@ def test_install_omp_integration_exposes_skill(tmp_path: Path, monkeypatch: pyte
 
     mcp_config = json.loads((tmp_path / ".omp" / "agent" / "mcp.json").read_text(encoding="utf-8"))
     assert mcp_config["mcpServers"]["hugin"]["args"][-2:] == ["--db", str(tmp_path / "hugin.sqlite")]
+    assert mcp_config["mcpServers"]["hugin"]["env"] == {
+        "HUGIN_CARD_ID": "${HUGIN_CARD_ID:-}",
+        "HUGIN_TAKEOVER": "${HUGIN_TAKEOVER:-}",
+    }
 
     skill_link = tmp_path / ".omp" / "agent" / "skills" / "hugin-orchestrator"
     assert skill_link.is_symlink()

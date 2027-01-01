@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from hugin.adapters import HarnessAdapter, InteractiveHarnessAdapter, WorkerRunResult
+from hugin.card_types import card_type_for
 from hugin.config import RuntimeSettings
 from hugin.models import Card
 
@@ -71,8 +72,8 @@ class SessionBackend(ABC):
     name: str
 
     @abstractmethod
-    def can_start(self) -> bool:
-        """Whether this backend can host a new worker turn right now."""
+    def can_start(self, card: Card) -> bool:
+        """Whether this backend can host a new worker turn for the card right now."""
 
     @abstractmethod
     def start(
@@ -112,7 +113,7 @@ class SubprocessBackend(SessionBackend):
         self._lock = threading.Lock()
         self._procs: dict[str, set[subprocess.Popen[str]]] = {}
 
-    def can_start(self) -> bool:
+    def can_start(self, card: Card) -> bool:
         return True
 
     def start(
@@ -321,8 +322,13 @@ class TernSessionBackend(SessionBackend):
         # Serialises session creation with teardown, so a stop never misses a session being opened.
         self._lifecycle = threading.Lock()
 
-    def can_start(self) -> bool:
-        return self._adapter.live and _inspect() is not None
+    def can_start(self, card: Card) -> bool:
+        spec = card_type_for(
+            card.inject_prompt,
+            getattr(self._adapter, "config_dir", None),
+            review_playbook=self._settings.review.playbook,
+        )
+        return not spec.tools and self._adapter.live and _inspect() is not None
 
     def start(
         self,

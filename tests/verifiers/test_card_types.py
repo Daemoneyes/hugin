@@ -73,6 +73,16 @@ def test_restricted_card_type_stays_restricted_outside_ephemeral(store: BoardSto
     assert "--tools=read,grep,glob,bash" in cmd
 
 
+def test_restricted_card_never_uses_tern_backend(store: BoardStore, tmp_path: Path) -> None:
+    from hugin.sessions import SubprocessBackend, TernSessionBackend
+
+    card = store.create_card(title="Review", inject_prompt="prompts/review.md")
+    settings = load_settings()
+    adapter = OmpAdapter(live=True, settings=settings)
+    assert SubprocessBackend(adapter, settings).can_start(card)
+    assert not TernSessionBackend(adapter, settings).can_start(card)
+
+
 @pytest.mark.parametrize(
     ("playbook", "action"), [("prompts/draft.md", "self_review"), ("prompts/implement.md", "spawn_review")]
 )
