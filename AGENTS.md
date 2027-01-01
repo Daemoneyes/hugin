@@ -71,7 +71,7 @@ Run at milestone acceptance, holding the coding model fixed and varying only the
 Whenever a change alters MCP tool schemas, card state transitions, trust boundaries, completion/merge gates, or user-visible Dashboard workflows, update these artifacts **after** the implementation passes verification (never ahead of the code, so agents do not call unshipped schemas):
 
 1. **Orchestrator Skill**: `integrations/omp/hugin-orchestrator/SKILL.md` (keep tool args, guardrails, completion semantics, and playbook routing in lockstep with `src/hugin/mcp_server.py` and `src/hugin/store.py`).
-2. **Playbooks & Prompt Registry**: affected files under `config/defaults/prompts/` plus any new playbook entries in `src/hugin/models.py` (`_PLAYBOOK_KINDS`) and `src/hugin/server.py` (`DEFAULT_PROMPTS`).
+2. **Playbooks & Prompt Registry**: affected files under `config/defaults/prompts/` plus their card type specs in `config/defaults/card_types.toml`.
 3. **Architecture & User Docs**: `DESIGN.md` (state machine, trust lattice, schema, UI invariants) and `README.md` (user-facing workflows, commands, setup).
 4. **Milestone Tracking**: `TODO.md` / `tests/features/*.feature` (reflect final shipped behavior; note any intentionally deferred items).
 

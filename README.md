@@ -89,6 +89,12 @@ confidence_threshold = 0.65
 
 A `mergeable` card offers **Merge & Done** once in `needs_review`. Merges run serially per folder via `ovnfs apply --atomic`, enforcing the **Reviewed-SHA lock** (`reviewed_head_drift`). On conflict, Hugin pulls the main folder's changes into the card's checkout (`resolving_conflict`), lets the worker resolve them (escalating preset on attempt 2 with a compact Handoff Brief), and escalates to a plain-English A/B decision if unresolved.
 
+## Card types and limits
+
+Each playbook has a card type in `config/defaults/card_types.toml` (override in `~/.config/hugin/`) that sets the default preset and isolation, the worker's tool allow-list, whether passing evidence waits in `needs_review`, and auto-review eligibility.
+
+`hugin.toml` caps fan-out (`max_children_per_parent = 8` per worker card) and concurrency (`max_concurrent_workers = 4`). Running cards over the concurrency cap stay queued until a slot frees.
+
 ## MCP tools (7 atomic tools)
 
 - `board_list` — list active cards

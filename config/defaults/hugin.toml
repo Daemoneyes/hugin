@@ -30,6 +30,11 @@ notify_cmd = ""
 # Weakest to strongest write-code presets. Failed conflict resolution retries on the next preset.
 preset_escalation = ["cheap", "standard", "deep"]
 
+# Fan-out guardrails. A worker may create at most this many child cards under its own card.
+max_children_per_parent = 8
+# The scheduler starts no new worker while this many are active; the rest stay queued in running.
+max_concurrent_workers = 4
+
 # Preview sizing (full stdout/stderr is ALWAYS persisted to disk without truncation)
 summary_preview_chars = 240
 stderr_tail_lines = 40

@@ -19,11 +19,11 @@ from hugin.service import (
 
 
 def test_dashboard_is_english() -> None:
-    from hugin.server import DASHBOARD_HTML, DEFAULT_ISOLATIONS, DEFAULT_PROMPTS
+    from hugin.server import DASHBOARD_HTML, DEFAULT_ISOLATIONS, prompt_options
 
     assert '<html lang="en"' in DASHBOARD_HTML
     assert not any("\u3400" <= char <= "\u9fff" for char in DASHBOARD_HTML)
-    assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_PROMPTS)
+    assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in prompt_options())
     assert all(not any("\u3400" <= char <= "\u9fff" for char in label) for _, label in DEFAULT_ISOLATIONS)
 
 

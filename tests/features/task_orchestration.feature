@@ -128,3 +128,26 @@ Feature: Task Orchestration, Fan-in Dependencies, Trust Boundaries, and Decision
     And the prompt for "HUG-340.3" includes labelled medium-trust summary, decisions, and report path of "HUG-340.1" and "HUG-340.2"
     And the prompt for "HUG-340.3" includes sibling coordinate for "HUG-340.4"
     And the prompt for "HUG-340.3" omits raw worker transcripts and boilerplate approval notes
+
+  Scenario: Orchestrator cards never auto-complete on AI evidence
+    Given an isolated Hugin board with a simulated clock
+    When a running ephemeral card "HUG-350" is created with playbook "prompts/orchestrate.md"
+    And an AI worker submits passing evidence at commit_sha "abc1234" for "HUG-350"
+    Then card "HUG-350" has status "needs_review"
+    And card "HUG-350" is never automatically marked "done"
+
+  Scenario: A worker cannot fan out beyond max_children_per_parent
+    Given an isolated Hugin board with a simulated clock
+    And a running Lead Card "HUG-360" with workspace "/tmp/repo-alpha"
+    When MCP is invoked with worker card id "HUG-360"
+    And the worker creates 8 children
+    Then creating one more child is rejected naming max_children_per_parent
+    And card "HUG-360" has exactly 8 children
+
+  Scenario: The scheduler queues running cards beyond max_concurrent_workers
+    Given an isolated Hugin board with a simulated clock
+    And 6 running cards and a worker runner whose turns are held open
+    When the scheduler ticks
+    Then exactly 4 workers are active and 2 running cards stay queued
+    When the held turns finish and the scheduler ticks again
+    Then every card has had exactly one worker turn

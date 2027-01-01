@@ -176,6 +176,12 @@ else:
 
 
 @pytest.fixture(autouse=True)
+def outside_worker_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests run inside a Hugin worker too; its card identity must not leak into MCP calls."""
+    monkeypatch.delenv("HUGIN_CARD_ID", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def reset_tern_inspect_cache() -> Iterator[None]:
     from hugin.sessions import _reset_tern_inspect_cache
 

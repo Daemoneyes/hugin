@@ -12,7 +12,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from hugin.config import RuntimeSettings
+from hugin.card_types import card_type_for
+from hugin.config import RuntimeSettings, load_settings
 from hugin.export import export_board
 from hugin.models import (
     DEFAULT_PLAYBOOK,
@@ -76,7 +77,10 @@ class BoardStore:
         *,
         project_id: str | None = None,
         project_prefix: str | None = None,
+        config_dir: Path | None = None,
     ) -> None:
+        self.config_dir = config_dir
+        self._review_playbook = load_settings(config_dir).review.playbook
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.clock: Clock = clock or WallClock()
@@ -316,15 +320,22 @@ class BoardStore:
         parent_id: str | None = None,
         depends_on_ids: list[str] | tuple[str, ...] | None = None,
         auto_start: bool = False,
-        preset: str = "standard",
+        preset: str | None = None,
         model_override: str = "",
         inject_prompt: str = DEFAULT_PLAYBOOK,
-        isolation: str = "mergeable",
+        isolation: str | None = None,
         origin: str = "user_direct",
         trust: TrustLevel = TrustLevel.HIGH,
+        max_siblings: int | None = None,
     ) -> Card:
+        """Create a card; unset preset and isolation come from the playbook's card type.
+
+        `max_siblings` rejects a subtask whose parent already has that many children.
+        """
         dep_list = self._normalize_dep_ids(depends_on_ids)
-        norm_isolation = normalize_isolation(isolation)
+        spec = card_type_for(inject_prompt, self.config_dir, review_playbook=self._review_playbook)
+        preset = preset or spec.preset
+        norm_isolation = normalize_isolation(isolation or spec.isolation)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -334,6 +345,15 @@ class BoardStore:
                         raise ValueError(f"parent card {parent_id} not found")
                     if parent.parent_id is not None:
                         raise ValueError("Hugin enforces strictly 1-level subtasks (no 2-level nesting)")
+                    if max_siblings is not None:
+                        children = self._conn.execute(
+                            "SELECT COUNT(*) FROM cards WHERE parent_id = ?", (parent_id,)
+                        ).fetchone()[0]
+                        if children >= max_siblings:
+                            raise ValueError(
+                                f"card {parent_id} already has {children} child cards "
+                                f"(max_children_per_parent={max_siblings})"
+                            )
                     if not workspace_dir and parent.workspace_dir:
                         workspace_dir = parent.workspace_dir
                     card_project_id = parent.project_id
@@ -660,9 +680,9 @@ class BoardStore:
             merging = card.status in MERGE_STATUSES
             can_complete = card.status in (CardStatus.RUNNING, CardStatus.NEEDS_REVIEW)
             unmerged_checkout = card.isolation == "mergeable" and bool(card.active_checkout_path)
-            ephemeral_research = card.isolation == "ephemeral" and card.inject_prompt == "prompts/research.md"
+            spec = card_type_for(card.inject_prompt, self.config_dir, review_playbook=self._review_playbook)
             gate_green = exit_code == 0 and bool(commit_sha.strip())
-            needs_hold = sticky_ack or unmerged_checkout or ephemeral_research
+            needs_hold = sticky_ack or unmerged_checkout or spec.hold_in_review
 
             passed = gate_green and can_complete and not card.awaiting_decision and not merging and not needs_hold
             hold_for_review = (
@@ -710,8 +730,8 @@ class BoardStore:
                 verdict = "HELD (human acknowledgment required for recorded decisions)"
             elif hold_for_review and unmerged_checkout:
                 verdict = "HELD (needs merge into main folder before done)"
-            elif hold_for_review and ephemeral_research:
-                verdict = "HELD (ephemeral research requires human review)"
+            elif hold_for_review:
+                verdict = f"HELD ({spec.name} cards require human review)"
             else:
                 verdict = f"REJECTED (exit={exit_code}, remains {card.status.value})"
 
@@ -1056,14 +1076,16 @@ class BoardStore:
         """On server startup, move orphaned running cards to blocked and close unfinished runs."""
         with self._lock:
             now = self.clock.now()
+            # A running card without an unfinished run is still queued; the scheduler picks it up.
+            orphan_cards = self._conn.execute(
+                "SELECT id, status FROM cards WHERE status IN (?, ?) OR (status = ? AND id IN "
+                "(SELECT card_id FROM worker_runs WHERE finished_at IS NULL))",
+                (CardStatus.MERGING.value, CardStatus.RESOLVING_CONFLICT.value, CardStatus.RUNNING.value),
+            ).fetchall()
             cur = self._conn.execute(
                 "UPDATE worker_runs SET finished_at = ?, outcome = 'orphaned' WHERE finished_at IS NULL",
                 (now,),
             )
-            orphan_cards = self._conn.execute(
-                "SELECT id, status FROM cards WHERE status IN (?, ?, ?)",
-                (CardStatus.RUNNING.value, CardStatus.MERGING.value, CardStatus.RESOLVING_CONFLICT.value),
-            ).fetchall()
             for row in orphan_cards:
                 cid = str(row["id"])
                 prev_status = CardStatus(str(row["status"]))
